@@ -93,6 +93,37 @@ export function timezoneOffsetMinutes(timeZone, date = new Date()) {
     return Math.round((asUtc - date.getTime()) / 60000);
   } catch { return 300; } // Asia/Karachi fallback.
 }
+// Wall-clock 'YYYY-MM-DDTHH:MM' in an IANA timezone -> UTC Date.
+// Throws on malformed input, unknown timezone, or a local time that does
+// not exist (DST spring-forward gap).
+export function zonedLocalToUtc(local, timeZone = 'Asia/Karachi') {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(local || '').trim());
+  if (!match) throw new Error('Local publish time must use YYYY-MM-DDTHH:MM.');
+  try { new Intl.DateTimeFormat('en-US', { timeZone }); }
+  catch { throw new Error('Timezone is invalid. Use an IANA name such as Asia/Karachi.'); }
+  const [year, month, day, hour, minute, second] = match.slice(1).map(v => Number(v || 0));
+  const wallAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(wallAsUtc);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day || check.getUTCHours() !== hour || check.getUTCMinutes() !== minute) {
+    throw new Error('Local publish time is not a real date and time.');
+  }
+  // Offset at the wall time can differ from offset at the UTC instant (DST);
+  // recompute once at the candidate instant, like slotForDay does.
+  const offset = timezoneOffsetMinutes(timeZone, new Date(wallAsUtc));
+  let utc = wallAsUtc - offset * 60000;
+  utc = wallAsUtc - timezoneOffsetMinutes(timeZone, new Date(utc)) * 60000;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit'
+  }).formatToParts(new Date(utc));
+  const get = type => Number(parts.find(part => part.type === type).value);
+  if (get('year') !== year || get('month') !== month || get('day') !== day ||
+      get('hour') !== hour || get('minute') !== minute) {
+    throw new Error('That local time does not exist in the selected timezone (daylight-saving gap). Pick another time.');
+  }
+  return new Date(utc);
+}
 export function slotForDay(dayOffset, dailyTime = '19:00', now = new Date(), timeZone = 'Asia/Karachi') {
   const [hour, minute] = dailyTime.split(':').map(Number);
   const offsetNow = timezoneOffsetMinutes(timeZone, now);
@@ -181,18 +212,20 @@ export function scriptMetrics(script = '', hook = '') {
   return { words, hookWords, secondsAt150, secondsAt165, estimatedScenes, checks, score: clamp(checks.filter(c => c.pass).length / checks.length * 100) };
 }
 
+// Canonical metadata checks. `pass` is kept for existing consumers;
+// `id`/`passed`/`fix` serve the tools API contract.
 export function metadataQuality(video = {}) {
   const title = String(video.title || '');
   const description = String(video.description || '');
   const tags = Array.isArray(video.tags) ? video.tags : [];
   const checks = [
-    { label: 'Title is clear and under 70 characters', pass: title.length >= 18 && title.length <= 70, points: 24 },
-    { label: 'Title has a question or contrast', pass: /\?|\bvs\b|why|how|really|first|never/i.test(title), points: 16 },
-    { label: 'Description explains the payoff', pass: description.length >= 80, points: 20 },
-    { label: 'Description includes #Shorts', pass: /#shorts/i.test(description), points: 12 },
-    { label: 'At least three focused tags', pass: tags.length >= 3, points: 16 },
-    { label: 'Private or scheduled-private start', pass: video.privacy === 'private', points: 12 }
-  ];
+    { id: 'title-length', label: 'Title is clear and under 70 characters', pass: title.length >= 18 && title.length <= 70, points: 24, fix: 'Write a clear title of 18-70 characters (100 maximum).' },
+    { id: 'title-hook', label: 'Title has a question or contrast', pass: /\?|\bvs\b|why|how|really|first|never/i.test(title), points: 16, fix: 'Open a curiosity gap: use Why/How, a question, or an X vs Y contrast.' },
+    { id: 'description-length', label: 'Description explains the payoff', pass: description.length >= 80, points: 20, fix: 'Add at least 80 characters explaining the payoff, without copying a source description.' },
+    { id: 'description-shorts', label: 'Description includes #Shorts', pass: /#shorts/i.test(description), points: 12, fix: 'Add #Shorts to the description.' },
+    { id: 'tags-count', label: 'At least three focused tags', pass: tags.length >= 3, points: 16, fix: 'Add at least three focused tags.' },
+    { id: 'privacy-private', label: 'Private or scheduled-private start', pass: video.privacy === 'private', points: 12, fix: 'Start private; scheduled videos publish from private.' }
+  ].map(check => ({ ...check, passed: check.pass }));
   return { score: checks.filter(c => c.pass).reduce((sum, c) => sum + c.points, 0), checks };
 }
 
@@ -353,7 +386,8 @@ export function parseCsv(text) {
   const keyMap = {
     title: 'title', description: 'description', tags: 'tags', filename: 'fileName',
     fileurl: 'fileUrl', url: 'fileUrl', publishdate: 'publishAt', publishat: 'publishAt',
-    category: 'category', format: 'format', thumbnailtext: 'thumbnailText', notes: 'notes'
+    category: 'category', format: 'format', thumbnailtext: 'thumbnailText', covertext: 'thumbnailText',
+    notes: 'notes', script: 'script', source1: 'source1', source2: 'source2', privacy: 'privacy'
   };
   return rows.slice(1).map(values => {
     const item = {};

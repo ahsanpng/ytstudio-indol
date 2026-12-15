@@ -1,6 +1,14 @@
-// Honest copyright-risk checks. This reduces risk; it never guarantees clearance.
+// Copyright Testing module: honest copyright-risk checks for stored videos,
+// AI jobs, and ad-hoc packages. Checks cover n-gram/Jaccard similarity and
+// the longest copied phrase vs the source, repeated phrases, source
+// thumbnail/media URL or hash reuse, licence/attribution/disclosure
+// presence, trademark and person-likeness manual-review flags (keyword/field
+// based only), original-angle confirmation, and fact-check status.
+// This reduces risk; it never guarantees clearance or Content ID results.
 export const COPYRIGHT_CHECKER_VERSION = 'local-risk-checker-1.0';
 export const COPYRIGHT_SECRET_KEYS = ['COPYRIGHT_PROVIDER_URL', 'COPYRIGHT_PROVIDER_API_KEY'];
+export const COPYRIGHT_DISCLAIMER =
+  'Risk check only. It cannot guarantee no copyright claim, Content ID match, strike, or rights-holder action.';
 
 const clean = value => String(value || '').trim();
 const words = text => clean(text).toLowerCase().replace(/[^a-z0-9\s']/g, ' ')
@@ -204,11 +212,29 @@ export function analyzeCopyright(input = {}) {
 
   const promptText = [candidate.visualPrompts, candidate.scenes?.map(scene => scene.visualPrompt),
     candidate.thumbnailText].flat().filter(Boolean).join(' ');
-  if (/\b(logo|trademark|brand mark|celebrity|famous person|face of|likeness of)\b/i.test(promptText) &&
-      !clean(assets.trademarkReview)) {
-    add('trademark_likeness', 'medium', 12, 'Trademark or likeness review needed',
-      'Visual prompts mention a logo, trademark, celebrity, face, or likeness.',
-      'Remove protected marks/likenesses or record a specific review and permission/licence.');
+  // Keyword/field flags only: they ask for manual review, they are not
+  // legal findings about any specific mark or person.
+  const reviewText = [candidate.title, candidate.script, candidate.description, promptText]
+    .filter(Boolean).join(' ');
+  const trademarkHit = /\b(logo|trademark|brand mark|disney|marvel|pixar|nike|adidas|coca-cola|mcdonald'?s|pokemon|pokémon|harry potter|star wars|batman|spider-?man)\b|®|™/i.test(reviewText);
+  if (trademarkHit && !clean(assets.trademarkReview)) {
+    add('trademark_manual_review', 'medium', 10, 'Trademark manual-review flag',
+      'Title, script, description, or visual prompts mention a logo, trademark, or known brand. Keyword flag only; review manually.',
+      'Remove protected marks or record a specific review and permission/licence.');
+  } else if (trademarkHit) {
+    add('trademark_manual_review', 'low', 0, 'Trademark manual-review flag',
+      'A logo/trademark/brand keyword was found and a review note is recorded. Confirm the review still matches the final visuals.',
+      'Keep the review note accurate for the final file.');
+  }
+  const likenessHit = /\b(celebrity|famous person|face of|voice of|likeness|impersonat\w*|deepfake)\b/i.test(reviewText);
+  if (likenessHit && !clean(assets.personLikenessReview)) {
+    add('person_likeness_manual_review', 'medium', 10, 'Person-likeness manual-review flag',
+      'Title, script, description, or visual prompts mention a celebrity, face, voice, or likeness. Keyword flag only; review manually.',
+      'Remove any real person’s face/voice/likeness or record permission.');
+  } else if (likenessHit) {
+    add('person_likeness_manual_review', 'low', 0, 'Person-likeness manual-review flag',
+      'A likeness keyword was found and a review note is recorded. Confirm it still matches the final file.',
+      'Keep the review note accurate for the final file.');
   }
   if (!clean(assets.trademarkReview)) {
     add('trademark_review_missing', 'low', 3, 'Trademark review not recorded',
@@ -238,12 +264,15 @@ export function analyzeCopyright(input = {}) {
       'Change the hook, structure, examples, and payoff to avoid reused-content risk.');
   }
 
-  if ((source.url || source.title) && !assets.originalAngleConfirmed) {
+  // manualReviewChecks: the testing tool (and every server-run check) also
+  // flags unconfirmed original angle / fact-check when no source is stored.
+  const reviewRequired = Boolean(source.url || source.title || input.manualReviewChecks);
+  if (reviewRequired && !assets.originalAngleConfirmed) {
     add('original_angle_unconfirmed', 'low', 4, 'Original angle not confirmed',
       'The transformation checklist does not confirm a new angle and presentation.',
       'Confirm: topic/facts only, new angle, original script, new visuals/voice/music/captions/metadata.');
   }
-  if ((source.url || source.title) && !assets.independentFactCheckConfirmed &&
+  if (reviewRequired && !assets.independentFactCheckConfirmed &&
       candidate.factCheckStatus !== 'two_sources') {
     add('independent_fact_check', 'medium', 8, 'Independent fact-check not complete',
       'Facts have not been confirmed from two independent reliable sources.',
@@ -288,8 +317,97 @@ export function analyzeCopyright(input = {}) {
       externalId: provider.externalId || '',
       score: Number.isFinite(Number(provider.score)) ? Number(provider.score) : null
     } : { status: 'not_run', detail: 'External provider was not called for this local analysis.' },
-    disclaimer: 'Risk check only. It cannot guarantee no copyright claim, Content ID match, strike, or rights-holder action.'
+    disclaimer: COPYRIGHT_DISCLAIMER
   };
+}
+
+const truthy = value => value === true || /^(true|yes)$/i.test(clean(value));
+
+// Ad-hoc testing input -> the same candidate/source/assets shape stored
+// videos and AI jobs use, so one checker serves every mode.
+// thumbnailUrl/mediaUrl are the candidate's media; sourceThumbnailUrl and
+// sourceMediaUrl name the source media they must not reuse.
+export function buildAdhocCopyrightInput(adhoc = {}) {
+  const assets = { ...defaultCopyrightAssets(), ...(adhoc.assets || {}) };
+  const licenceNotes = clean(adhoc.licenceNotes || adhoc.licenseNotes);
+  if (licenceNotes) {
+    for (const key of ['visuals', 'music', 'voice', 'fonts']) {
+      if (!adhoc.assets?.[key]) assets[key] = licenceNotes;
+    }
+  }
+  if (clean(adhoc.trademarkReview)) assets.trademarkReview = clean(adhoc.trademarkReview);
+  if (clean(adhoc.personLikenessReview)) assets.personLikenessReview = clean(adhoc.personLikenessReview);
+  assets.originalAngleConfirmed = truthy(adhoc.originalAngleConfirmed) || Boolean(assets.originalAngleConfirmed);
+  assets.independentFactCheckConfirmed = adhoc.factCheckStatus === 'two_sources' ||
+    Boolean(assets.independentFactCheckConfirmed);
+  return {
+    candidate: {
+      title: clean(adhoc.title), script: clean(adhoc.script),
+      description: clean(adhoc.description),
+      thumbnailUrl: clean(adhoc.thumbnailUrl || adhoc.candidateThumbnailUrl),
+      mediaUrl: clean(adhoc.mediaUrl || adhoc.candidateMediaUrl),
+      fileUrl: clean(adhoc.fileUrl),
+      sourceAttribution: clean(adhoc.attribution),
+      // Ad-hoc test: disclosure must be explicitly on, not inherited.
+      syntheticMediaDisclosure: adhoc.disclosure === undefined ? false : truthy(adhoc.disclosure),
+      factCheckStatus: clean(adhoc.factCheckStatus) || 'not_started'
+    },
+    source: {
+      title: clean(adhoc.sourceTitle), caption: clean(adhoc.sourceText),
+      url: clean(adhoc.sourceUrl), author: clean(adhoc.sourceAuthor),
+      thumbnailUrl: clean(adhoc.sourceThumbnailUrl), mediaUrl: clean(adhoc.sourceMediaUrl)
+    },
+    assets
+  };
+}
+
+// Contract shape for the testing tool, as a superset of the stored report
+// shape (score/findings[].code+title/provider/reportHash keep working).
+export function normalizeCopyrightReport(report = {}, extra = {}) {
+  const similarity = report.similarity || {};
+  const repeated = report.repeatedPhrases || similarity.repeatedPhrases || [];
+  const riskScore = Number(report.riskScore ?? report.score ?? 0);
+  return {
+    ...(report.id || extra.id ? { id: extra.id || report.id } : {}),
+    ...(extra.subject || report.subject ? { subject: extra.subject || report.subject } : {}),
+    riskScore, score: riskScore,
+    level: report.level || 'low',
+    findings: (report.findings || []).map(finding => ({
+      id: finding.id || finding.code, code: finding.code || finding.id,
+      severity: finding.severity, label: finding.label || finding.title,
+      title: finding.title || finding.label, detail: finding.detail || '',
+      fix: finding.fix || '', points: Number(finding.points || 0)
+    })),
+    similarity: {
+      jaccard: similarity.jaccard ?? similarity.jaccard3 ?? 0,
+      jaccard3: similarity.jaccard3 ?? similarity.jaccard ?? 0,
+      jaccard5: similarity.jaccard5 ?? 0,
+      longestPhraseWords: similarity.longestPhraseWords ?? similarity.longestCopiedWords ?? 0,
+      longestCopiedWords: similarity.longestCopiedWords ?? similarity.longestPhraseWords ?? 0,
+      longestCopiedPhrase: similarity.longestCopiedPhrase || '',
+      candidateWords: similarity.candidateWords ?? 0,
+      sourceWords: similarity.sourceWords ?? 0,
+      repeatedPhrases: repeated
+    },
+    repeatedPhrases: repeated,
+    fieldSimilarity: report.fieldSimilarity || {},
+    checkerVersion: report.checkerVersion || COPYRIGHT_CHECKER_VERSION,
+    checkedAt: report.checkedAt || new Date().toISOString(),
+    providerConfigured: extra.providerConfigured ?? report.providerConfigured ?? false,
+    provider: report.provider || { status: 'not_run', detail: '' },
+    ...(report.reportHash ? { reportHash: report.reportHash } : {}),
+    disclaimer: report.disclaimer || COPYRIGHT_DISCLAIMER
+  };
+}
+
+// Local ad-hoc test (no external provider call). The API route uses the
+// same builder plus the configured provider, when one is set.
+export function runCopyrightTest(adhoc = {}, settings = {}, previousScripts = []) {
+  const { candidate, source, assets } = buildAdhocCopyrightInput(adhoc);
+  const report = analyzeCopyright({
+    candidate, source, assets, settings, previousScripts, manualReviewChecks: true
+  });
+  return normalizeCopyrightReport(report, { providerConfigured: false });
 }
 
 export function copyrightGate(report, settings = {}, options = {}) {

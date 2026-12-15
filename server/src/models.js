@@ -95,6 +95,9 @@ const sourceAccountSchema = new mongoose.Schema({
   autoCreateDraft: { type: Boolean, default: true }, autoApprove: { type: Boolean, default: false },
   maxPostsPerCheck: { type: Number, default: 10 },
   includeKeywords: [String], excludeKeywords: [String],
+  fullAuto: { type: Boolean, default: false },
+  nextPageToken: String, uploadsPlaylistId: String, loadRoute: String,
+  loadNote: String, hasMore: { type: Boolean, default: false }, lastLoadedAt: Date,
   lastCheckedAt: Date, nextCheckAt: Date, lastError: String, failureCount: { type: Number, default: 0 }
 }, { timestamps: true });
 const sourcePostSchema = new mongoose.Schema({
@@ -103,7 +106,9 @@ const sourcePostSchema = new mongoose.Schema({
   url: String, title: String, caption: String, description: String, author: String,
   publishedAt: Date, thumbnailUrl: String, mediaUrl: String,
   metrics: mongoose.Schema.Types.Mixed, raw: mongoose.Schema.Types.Mixed,
-  fetchedAt: Date, status: String, aiJobId: String
+  fetchedAt: Date, status: String, aiJobId: String,
+  processingState: String, processingReason: String,
+  checkedAt: Date, processedAt: Date
 }, { timestamps: true });
 const aiJobSchema = new mongoose.Schema({
   _id: { type: String, required: true }, ownerId: { type: String, index: true },

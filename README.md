@@ -9,16 +9,152 @@ Vercel serverless function.
   the frontend domain (cookies stay same-site).
 - Root `/` returns a small JSON identity response; health is `/api/health`.
 
+## Architecture: backend owns logic, frontend is interface-only
+
+All business logic lives here: auth/sessions, database, secrets, media
+storage, scheduling, metadata/script scoring, bulk parsing and validation,
+template variations, settings defaults, Source Watcher, AI packages, and the
+Copyright Testing tool. The frontend renders forms and results from these
+endpoints; it must not compute scores, parse bulk files, hold bearer tokens,
+keep device backups, or upload to Blob directly.
+
+- **Auth/session**: login/signup set an HttpOnly `ytstudio_session` cookie
+  (7 days, sliding renewal). `GET /api/auth/me` returns the user or 401 JSON;
+  logout deletes the session and clears the cookie. Cookie mutations need the
+  `x-requested-with: ytstudio` header (CSRF defence); login/signup are exempt.
+  Bearer tokens still work for API clients, but the frontend is cookie-only.
+- **Media**: `POST /api/media/upload?filename=name.mp4&contentType=video/mp4`
+  (filename also accepted via URI-encoded `X-File-Name` header; optional
+  `&videoId=` to attach) takes the raw file body (MP4/MOV/WebM,
+  256 MB cap) and stores it server-side via `BLOB_READ_WRITE_TOKEN`,
+  returning `{ok, fileUrl, storage}`. Without the token it answers 501 JSON
+  naming the missing setup — never a fake success.
+- **Workspace backup/restore**: `GET /api/workspace/export` and
+  `POST /api/workspace/import` are owner-scoped and secret-free (passwords,
+  secrets, API keys, sessions, and YouTube tokens are never exported or
+  imported).
+- **Source Watcher rule**: watched accounts are topic inspiration only. Every
+  package must be original — new angle, script, visuals, voice, music,
+  captions, and metadata — with fact-check (two independent sources) and
+  copyright gates before approval. Source material is never copied or
+  re-uploaded.
+
 ## Layout
 
 - `api/index.js` — Vercel serverless entry (reuses one app/store per warm instance)
-- `server/src/` — API routes, store, models, YouTube OAuth/upload, Source
-  Watcher, copyright check, workspace export/import
+- `server/src/` — API routes (`app.js`), store, models, YouTube OAuth/upload,
+  Source Watcher (`watcher.js`), Copyright Testing (`copyright.js`), creator
+  tools (`tools.js`: metadata score, script check, bulk validate, template
+  variations), workspace export/import
 - `server/tests/` — backend tests (`npm test`)
+
+## Creator tools and Copyright Testing endpoints
+
+All require auth, are owner-scoped, and answer JSON errors.
+
+- `POST /api/tools/metadata-score` `{title, description, tags, coverText, fileUrl?}`
+  → `{ok, score, level, checks:[{id, label, passed, fix}]}` (tags: array or string)
+- `POST /api/tools/script-check` `{hook, script, source1, source2}`
+  → `{ok, wordCount, durationSeconds, sceneEstimate, checks, ready}` using the
+  owner's settings (words per minute, target seconds, sources required)
+- `POST /api/tools/bulk-validate` `{text, format?: csv|json|auto}`
+  → `{ok, rows, errors:[{row, message}], count}` — parse, validate, and
+  dedupe within the file server-side, capped at 200 rows, nothing saved.
+  Row numbers are 1-based data rows (CSV header not counted).
+- `POST /api/tools/variations` `{title, topic?}` → `{ok, variations, label:
+  "Template, not AI"}` (legacy `POST /api/ideas/variations` still works)
+- `GET /api/settings/defaults` → `{ok, defaults}` — canonical defaults from
+  `utils.js`; the frontend must not hardcode its own
+- `POST /api/copyright/test` — one of `{videoId}`, `{jobId}`, or
+  `{adhoc:{title, script, description, sourceTitle, sourceText, sourceUrl,
+  thumbnailUrl, mediaUrl, sourceThumbnailUrl?, sourceMediaUrl?, attribution,
+  licenceNotes, disclosure, originalAngleConfirmed, factCheckStatus}}`
+  → `{ok, report:{id, riskScore, level, findings:[{id, severity, label,
+  detail, fix}], similarity:{jaccard, longestPhraseWords, repeatedPhrases},
+  checkerVersion, checkedAt, providerConfigured, disclaimer}, gate}`.
+  Checks: n-gram/Jaccard/longest copied phrase vs source, repeated phrases,
+  source thumbnail/media URL reuse, licence/attribution/disclosure presence,
+  trademark and person-likeness manual-review flags (keyword/field based),
+  original-angle confirmation, fact-check status. Video/job tests persist
+  report + history; ad-hoc tests persist only an audit event (score metadata,
+  no text dump). This reduces risk; it is not Content ID clearance.
+- `GET /api/copyright/history?videoId=|jobId=` → `{ok, history, override, gate}`
+  (400 if neither, JSON 404 if not owned/found)
+- `POST /api/copyright/override` `{videoId|jobId, acknowledged:true}` — 400
+  unless `acknowledged` is exactly `true`; records the override + audit event
+  and returns the updated gate state. Approve/upload gates respect the
+  settings max risk (`copyrightMaxAllowedRisk`) and a recorded override while
+  the package is unchanged.
+- `POST /api/videos/schedule-preview` `{ids, rules}` → `{ok, preview, slots}`
+  where each slot is `{id, title, status, publishAt (ISO UTC), label}` with
+  the label in the slot timezone.
+- `POST /api/videos/:id/reschedule` accepts `{publishAtLocal:
+  "YYYY-MM-DDTHH:MM", timezone: "Area/City"}` (converted server-side, stored
+  as UTC) and legacy `{publishAt}` ISO.
+- `POST /api/videos/import` accepts `{rows:[...]}` (e.g. bulk-validate output)
+  or `{text, format}` parsed server-side; returns honest `created`/`skipped`
+  counts (`saved`/`errors` kept as aliases).
+- `POST /api/copyright/test` also accepts `{sourcePostId, title, sourceTitle,
+  sourceUrl, ...}` to run against a stored source post.
+
+## Channel loading and Full Auto
+
+Paste a channel link; the backend loads that account's videos inside the app.
+
+- `POST /api/channels/load` `{url, limit?}` — detects platform from the URL
+  (YouTube channel/@handle/video, TikTok profile/video, Instagram
+  profile/post/reel, Facebook Page/video). YouTube handles resolve to channel
+  IDs server-side via the Data API (`channels?forHandle`) when
+  `YOUTUBE_API_KEY` is set; without a key a handle/video link returns a clear
+  423 (paste the channel ID URL or add the key — never fake data). With a key,
+  uploads load via playlistItems pagination (up to 200 per request,
+  `nextPageToken` stored on the source); without one, channel RSS loads the
+  latest ~15 and the response `note` labels it limited. TikTok/Instagram/
+  Facebook listing needs the official API for an authorized account; otherwise
+  the source is saved with an honest `note` and no fake posts (a pasted post
+  link loads that single post). Source accounts dedupe per owner + platform +
+  external ID/handle/URL; posts dedupe by platform + external ID, refreshing
+  title/thumbnail/views without resetting processing markers.
+  → `{ok, source, posts, count, total, added, duplicates, hasMore, note}`
+- `GET /api/source-posts?sourceId=&search=&sort=newest|oldest|views&limit=&offset=`
+  → `{ok, posts, total}` owner-scoped (404 JSON for another owner's source).
+- `POST /api/sources/:id/load-more` `{limit?}` — next YouTube API page via the
+  stored token, or an RSS/official-API re-check → `{ok, added, total, hasMore,
+  note}`. Refresh (`POST /api/sources/:id/check`) also stores only new posts.
+
+**Full Auto per watched account** (user enables once):
+
+- `PUT /api/sources/:id/full-auto` `{enabled}` — enabling loads ALL account
+  videos (YouTube API pagination to the end, safety cap 1000; RSS/other
+  platforms labelled limited) and queues them oldest-first. Disabling keeps
+  loaded videos and markers; nothing auto-posts.
+- `GET /api/sources/:id/queue` → `{ok, source, counts, total, posted, held,
+  nextVideo, blockers, hasMore, note}`
+- `POST /api/sources/:id/queue/run` — manually advance the oldest queued item
+  one step, same gates. Cron (`/api/cron/auto-check`) and `POST /api/auto-check`
+  advance every Full Auto queue respecting cadence (`postsPerDay`, daily time,
+  spacing, timezone from settings) before uploading due videos.
+- State machine per SourcePost (persisted `processingState`/`processingReason`
+  /`checkedAt`/`processedAt`): `loaded → queued → ai_done →
+  copyright_checked → scheduled → posted`, plus `held` (copyright/fact-check
+  gate, with reason; queue moves on), `failed`, and `needs_check` (uncertain
+  upload — never blind-retried). Dedupe + checked markers mean nothing posts
+  twice; source re-check appends only new videos to the queue end.
+- Advance flow: AI original package from the topic/details (template-labelled
+  draft and wait when no AI key/provider/model) → copyright test + fact-check
+  gates → render worker (wait with status when none) → copyright automatic
+  gate → draft, auto-approve, schedule at cadence, upload at the slot to the
+  linked channel without per-video permission. High copyright risk or fact
+  failure is `held`, not posted.
+- Honest blockers (also returned as queue `blockers`): YouTube channel OAuth
+  connected once + confirmed + private test passed, `AI_API_KEY` with provider/
+  model, render worker (`RENDER_WORKER_URL`/`RENDER_WORKER_SECRET`), and
+  fact-check sources recorded per job when that gate is on. Jobs wait with a
+  clear status; nothing is ever fake-posted.
 
 ## Environment
 
-Set these in the Vercel backend project (see `.env.example`). Never commit
+Set these in the **backend** Vercel project (never the frontend). Never commit
 real values.
 
 Bootstrap (required before first real use):
@@ -31,11 +167,13 @@ Bootstrap (required before first real use):
 - `GOOGLE_REDIRECT_URI=https://ytstudiopng.vercel.app/api/youtube/callback`
 
 Optional, managed later in the app's Setup page where supported:
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BLOB_READ_WRITE_TOKEN`,
-`YOUTUBE_API_KEY`, `META_APP_ID`, `META_APP_SECRET`, `META_ACCESS_TOKEN`,
-`TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_ACCESS_TOKEN`,
-`AI_API_KEY`, `RENDER_WORKER_URL`, `RENDER_WORKER_SECRET`,
-`COPYRIGHT_PROVIDER_URL`, `COPYRIGHT_PROVIDER_API_KEY`.
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BLOB_READ_WRITE_TOKEN`
+(required for `POST /api/media/upload`), `YOUTUBE_API_KEY`, `META_APP_ID`,
+`META_APP_SECRET`, `META_ACCESS_TOKEN`, `TIKTOK_CLIENT_KEY`,
+`TIKTOK_CLIENT_SECRET`, `TIKTOK_ACCESS_TOKEN`, `AI_API_KEY`,
+`RENDER_WORKER_URL`, `RENDER_WORKER_SECRET`, `COPYRIGHT_PROVIDER_URL`,
+`COPYRIGHT_PROVIDER_API_KEY` (optional external copyright fingerprint check;
+without it the local checker still runs and `providerConfigured` is false).
 
 ## Cron
 

@@ -24,6 +24,7 @@ const clampWords = (text, max) => words(text).slice(0, max).join(' ');
 const safeJson = value => {
   try { return JSON.parse(value); } catch { return null; }
 };
+const httpError = (message, status = 400) => Object.assign(new Error(message), { status });
 
 export function sourceDefaults(settings = {}) {
   return {
@@ -61,6 +62,7 @@ export function validateSource(input = {}, settings = {}) {
     enabled: input.enabled !== false,
     autoCreateDraft: input.autoCreateDraft ?? defaults.autoCreateDraft,
     autoApprove: Boolean(input.autoApprove ?? defaults.autoApprove),
+    fullAuto: Boolean(input.fullAuto),
     maxPostsPerCheck: Math.max(1, Math.min(50, Number(input.maxPostsPerCheck || defaults.maxPostsPerCheck))),
     includeKeywords: list(input.includeKeywords),
     excludeKeywords: list(input.excludeKeywords)
@@ -140,8 +142,13 @@ export function normalizePost(input = {}, source = null) {
     mediaUrl: clean(input.mediaUrl),
     metrics: input.metrics && typeof input.metrics === 'object' ? input.metrics : {},
     raw: input.raw && typeof input.raw === 'object' ? input.raw : {},
-    fetchedAt: new Date().toISOString(),
-    status: 'fetched'
+    fetchedAt: input.fetchedAt || new Date().toISOString(),
+    status: input.status || 'fetched',
+    // Full Auto processing state machine marker (see app queue advance).
+    processingState: input.processingState || 'loaded',
+    processingReason: input.processingReason || '',
+    checkedAt: input.checkedAt || null,
+    processedAt: input.processedAt || null
   };
 }
 
@@ -191,10 +198,10 @@ export function parseYouTubeRss(xml, source) {
 
 async function resolveYouTubeChannel(source, env, fetchImpl) {
   if (/^UC[\w-]{20,}$/.test(source.accountId || '')) return source.accountId;
-  const handle = clean(source.handle || source.profileUrl.match(/@([\w.-]+)/)?.[1]).replace(/^@/, '');
-  if (!handle) throw new Error('Add a YouTube channel ID (UC...) or handle before checking this source.');
+  const handle = clean(source.handle || source.profileUrl?.match(/@([\w.-]+)/)?.[1]).replace(/^@/, '');
+  if (!handle) throw httpError('Add a YouTube channel ID (UC...) or handle before checking this source.', 400);
   if (!env.YOUTUBE_API_KEY) {
-    throw new Error('YouTube handle lookup needs YOUTUBE_API_KEY in Secrets, or enter the channel ID (UC...) to use the RSS fallback.');
+    throw httpError('YouTube handle lookup needs YOUTUBE_API_KEY in Setup Secrets. Add the key, or paste the channel ID URL (youtube.com/channel/UC...) to load via RSS instead.', 423);
   }
   const url = new URL('https://www.googleapis.com/youtube/v3/channels');
   url.searchParams.set('part', 'id,snippet,contentDetails');
@@ -206,24 +213,29 @@ async function resolveYouTubeChannel(source, env, fetchImpl) {
   return channelId;
 }
 
-async function fetchYouTubePosts(source, env, fetchImpl) {
-  const channelId = await resolveYouTubeChannel(source, env, fetchImpl);
-  if (!env.YOUTUBE_API_KEY) {
-    const xml = await fetchText(fetchImpl,
-      `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`);
-    return parseYouTubeRss(xml, source);
+const durationSeconds = iso => {
+  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(clean(iso));
+  return match ? Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0) : 0;
+};
+
+// One uploads-playlist page via the Data API, with views/duration details.
+async function fetchYouTubeUploadsPage(source, env, fetchImpl, { channelId, uploads, pageToken = '', maxResults = 50 }) {
+  let channelTitle = '';
+  if (!uploads) {
+    const channelUrl = new URL('https://www.googleapis.com/youtube/v3/channels');
+    channelUrl.searchParams.set('part', 'snippet,contentDetails,statistics');
+    channelUrl.searchParams.set('id', channelId);
+    channelUrl.searchParams.set('key', env.YOUTUBE_API_KEY);
+    const channelData = await fetchJson(fetchImpl, channelUrl);
+    uploads = channelData.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+    channelTitle = channelData.items?.[0]?.snippet?.title || '';
+    if (!uploads) throw new Error('YouTube uploads playlist was not returned for this channel.');
   }
-  const channelUrl = new URL('https://www.googleapis.com/youtube/v3/channels');
-  channelUrl.searchParams.set('part', 'snippet,contentDetails,statistics');
-  channelUrl.searchParams.set('id', channelId);
-  channelUrl.searchParams.set('key', env.YOUTUBE_API_KEY);
-  const channelData = await fetchJson(fetchImpl, channelUrl);
-  const uploads = channelData.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
-  if (!uploads) throw new Error('YouTube uploads playlist was not returned for this channel.');
   const listUrl = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
   listUrl.searchParams.set('part', 'snippet,contentDetails');
   listUrl.searchParams.set('playlistId', uploads);
-  listUrl.searchParams.set('maxResults', String(Math.min(50, source.maxPostsPerCheck || 10)));
+  listUrl.searchParams.set('maxResults', String(Math.max(1, Math.min(50, maxResults))));
+  if (pageToken) listUrl.searchParams.set('pageToken', pageToken);
   listUrl.searchParams.set('key', env.YOUTUBE_API_KEY);
   const listData = await fetchJson(fetchImpl, listUrl);
   const ids = (listData.items || []).map(item => item.contentDetails?.videoId).filter(Boolean);
@@ -236,7 +248,7 @@ async function fetchYouTubePosts(source, env, fetchImpl) {
     const videoData = await fetchJson(fetchImpl, videoUrl);
     details = new Map((videoData.items || []).map(item => [item.id, item]));
   }
-  return (listData.items || []).map(item => {
+  const posts = (listData.items || []).map(item => {
     const videoId = item.contentDetails?.videoId;
     const detail = details.get(videoId) || {};
     const snippet = detail.snippet || item.snippet || {};
@@ -251,11 +263,27 @@ async function fetchYouTubePosts(source, env, fetchImpl) {
         views: Number(detail.statistics?.viewCount || 0),
         likes: Number(detail.statistics?.likeCount || 0),
         comments: Number(detail.statistics?.commentCount || 0),
-        duration: detail.contentDetails?.duration || ''
+        duration: detail.contentDetails?.duration || '',
+        durationSeconds: durationSeconds(detail.contentDetails?.duration)
       },
       raw: { route: 'youtube_data_api', channelId }
     }, source);
   }).filter(post => post.externalId);
+  return { posts, nextPageToken: listData.nextPageToken || '', uploads, channelTitle };
+}
+
+async function fetchYouTubePosts(source, env, fetchImpl) {
+  const channelId = await resolveYouTubeChannel(source, env, fetchImpl);
+  if (!env.YOUTUBE_API_KEY) {
+    const xml = await fetchText(fetchImpl,
+      `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`);
+    return parseYouTubeRss(xml, source);
+  }
+  const page = await fetchYouTubeUploadsPage(source, env, fetchImpl, {
+    channelId, uploads: source.uploadsPlaylistId || '',
+    maxResults: Math.min(50, source.maxPostsPerCheck || 10)
+  });
+  return page.posts;
 }
 
 async function fetchMetaPosts(source, env, fetchImpl) {
@@ -382,6 +410,171 @@ export async function fetchManualPost(urlValue, env = {}, fetchImpl = fetch, sou
     raw: { route: embed ? 'oembed' : 'manual_url', provider: embed?.provider_name || parsed.platform, warning }
   }, source);
   return { post, warning };
+}
+
+// --- Channel-link loading: user pastes a channel/profile/post link, the
+// backend detects the platform and loads that account's videos/posts. ---
+export function parseChannelUrl(value) {
+  let raw = clean(value);
+  if (!raw) throw httpError('Paste a channel or profile link first.', 400);
+  if (!/^https?:\/\//i.test(raw)) raw = `https://${raw}`;
+  let url;
+  try { url = new URL(raw); } catch { throw httpError('Channel link is invalid.', 400); }
+  url.protocol = 'https:';
+  url.hash = '';
+  const host = url.hostname.replace(/^www\.|^m\./, '').toLowerCase();
+  const segments = url.pathname.split('/').filter(Boolean)
+    .map(segment => { try { return decodeURIComponent(segment); } catch { return segment; } });
+  const base = { platform: '', kind: 'channel', handle: '', accountId: '', profileUrl: '', postUrl: '', externalId: '' };
+
+  if (host === 'youtu.be' || host.endsWith('youtube.com')) {
+    base.platform = 'youtube';
+    const videoId = host === 'youtu.be' ? segments[0]
+      : url.searchParams.get('v') || (['shorts', 'live', 'embed'].includes(segments[0]) ? segments[1] : '');
+    if (videoId) {
+      return { ...base, kind: 'post', externalId: videoId, postUrl: `https://www.youtube.com/watch?v=${videoId}` };
+    }
+    if (segments[0] === 'channel' && segments[1]) {
+      return { ...base, accountId: segments[1], profileUrl: `https://www.youtube.com/channel/${segments[1]}` };
+    }
+    if (segments[0]?.startsWith('@')) {
+      const handle = segments[0].slice(1);
+      return { ...base, handle, profileUrl: `https://www.youtube.com/@${handle}` };
+    }
+    if (['c', 'user'].includes(segments[0]) && segments[1]) {
+      return { ...base, handle: segments[1], profileUrl: `https://www.youtube.com/${segments[0]}/${segments[1]}` };
+    }
+    throw httpError('That YouTube link is not a channel or video link. Paste a channel, @handle, or video URL.', 400);
+  }
+  if (host.endsWith('tiktok.com')) {
+    base.platform = 'tiktok';
+    if (segments[0]?.startsWith('@')) {
+      const handle = segments[0].slice(1);
+      if (segments[1] === 'video' && segments[2]) {
+        return { ...base, kind: 'post', handle, externalId: segments[2], postUrl: `https://www.tiktok.com/@${handle}/video/${segments[2]}`, profileUrl: `https://www.tiktok.com/@${handle}` };
+      }
+      return { ...base, handle, profileUrl: `https://www.tiktok.com/@${handle}` };
+    }
+    throw httpError('Paste a TikTok profile (@handle) or video URL; short share links cannot be resolved here.', 400);
+  }
+  if (host.endsWith('instagram.com')) {
+    base.platform = 'instagram';
+    if (['p', 'reel', 'tv'].includes(segments[0]) && segments[1]) {
+      return { ...base, kind: 'post', externalId: segments[1], postUrl: `https://www.instagram.com/${segments[0]}/${segments[1]}/` };
+    }
+    const reserved = ['explore', 'accounts', 'direct', 'stories', 'reels'];
+    if (segments[0] && !reserved.includes(segments[0])) {
+      return { ...base, handle: segments[0], profileUrl: `https://www.instagram.com/${segments[0]}/` };
+    }
+    throw httpError('Paste an Instagram profile, post, or reel URL.', 400);
+  }
+  if (host.endsWith('facebook.com') || host === 'fb.watch') {
+    base.platform = 'facebook';
+    const videoId = url.searchParams.get('v') ||
+      (['videos', 'reel', 'posts'].includes(segments[0]) ? segments[1] : '') ||
+      (segments[1] && ['videos', 'reel', 'posts'].includes(segments[1]) ? segments[2] : '');
+    if (host === 'fb.watch' && segments[0]) {
+      return { ...base, kind: 'post', externalId: segments[0], postUrl: `https://fb.watch/${segments[0]}/` };
+    }
+    if (videoId) {
+      const handle = segments[0] && !['watch', 'videos', 'reel', 'posts'].includes(segments[0]) ? segments[0] : '';
+      return { ...base, kind: 'post', handle, externalId: videoId, postUrl: url.toString(), profileUrl: handle ? `https://www.facebook.com/${handle}` : '' };
+    }
+    if (segments[0] === 'profile.php' && url.searchParams.get('id')) {
+      const accountId = url.searchParams.get('id');
+      return { ...base, accountId, profileUrl: `https://www.facebook.com/profile.php?id=${accountId}` };
+    }
+    const reserved = ['watch', 'groups', 'events', 'marketplace', 'gaming', 'reel', 'videos', 'posts', 'sharer', 'login'];
+    if (segments[0] && !reserved.includes(segments[0])) {
+      return { ...base, handle: segments[0], profileUrl: `https://www.facebook.com/${segments[0]}` };
+    }
+    throw httpError('Paste a Facebook Page, profile, or video URL.', 400);
+  }
+  throw httpError('Only YouTube, TikTok, Instagram, and Facebook channel links are supported.', 400);
+}
+
+export async function resolveYouTubeChannelId(source, env = {}, fetchImpl = fetch) {
+  return resolveYouTubeChannel(source, env, fetchImpl);
+}
+
+// A video link loads its channel: Data API snippet with a key, otherwise an
+// honest 423 (oEmbed only reveals the handle, RSS needs the channel ID).
+export async function resolveYouTubeVideoChannel(videoId, env = {}, fetchImpl = fetch) {
+  if (env.YOUTUBE_API_KEY) {
+    const url = new URL('https://www.googleapis.com/youtube/v3/videos');
+    url.searchParams.set('part', 'snippet');
+    url.searchParams.set('id', videoId);
+    url.searchParams.set('key', env.YOUTUBE_API_KEY);
+    const data = await fetchJson(fetchImpl, url);
+    const snippet = data.items?.[0]?.snippet;
+    if (!snippet?.channelId) throw httpError('That YouTube video was not found, so its channel cannot be loaded.', 400);
+    return { channelId: snippet.channelId, channelTitle: snippet.channelTitle || '' };
+  }
+  let handle = '';
+  try {
+    const embed = await oEmbedFor(
+      { platform: 'youtube', url: `https://www.youtube.com/watch?v=${videoId}` }, env, fetchImpl);
+    handle = clean(embed?.author_url).match(/@([\w.-]+)/)?.[1] || '';
+  } catch { /* Fall through to the honest blocker below. */ }
+  throw httpError(handle
+    ? `That video belongs to @${handle}. Loading its channel needs YOUTUBE_API_KEY in Setup Secrets, or paste the channel ID URL (youtube.com/channel/UC...) instead.`
+    : 'Loading a channel from a video link needs YOUTUBE_API_KEY in Setup Secrets, or paste the channel link (youtube.com/channel/UC...) instead.', 423);
+}
+
+// Load one batch of an account's posts. YouTube: Data API uploads pagination
+// with a key, channel RSS (latest ~15, labelled limited) without one. Other
+// platforms: official API for authorized accounts only, honest note otherwise.
+export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pageToken = '', limit = 50 } = {}) {
+  const capped = Math.max(1, Math.min(1000, Number(limit) || 50));
+  if (source.platform === 'youtube') {
+    const channelId = await resolveYouTubeChannel(source, env, fetchImpl);
+    if (!env.YOUTUBE_API_KEY) {
+      const xml = await fetchText(fetchImpl,
+        `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`);
+      const posts = parseYouTubeRss(xml, source).slice(0, capped);
+      return {
+        posts, nextPageToken: '', hasMore: false, channelId, loadRoute: 'youtube_rss',
+        note: `Loaded the latest ${posts.length} videos via channel RSS (limited to about 15). Add YOUTUBE_API_KEY in Setup Secrets to load the full uploads list with pagination.`
+      };
+    }
+    const posts = [];
+    let token = pageToken;
+    let uploads = source.uploadsPlaylistId || '';
+    let channelTitle = '';
+    while (posts.length < capped) {
+      const page = await fetchYouTubeUploadsPage(source, env, fetchImpl, {
+        channelId, uploads, pageToken: token, maxResults: Math.min(50, capped - posts.length)
+      });
+      posts.push(...page.posts);
+      uploads = page.uploads;
+      channelTitle = page.channelTitle || channelTitle;
+      token = page.nextPageToken;
+      if (!token || !page.posts.length) break;
+    }
+    return {
+      posts, nextPageToken: token, hasMore: Boolean(token), channelId, channelTitle,
+      uploadsPlaylistId: uploads, loadRoute: 'youtube_data_api',
+      note: token
+        ? `Loaded ${posts.length} videos via the YouTube Data API. Use Load more for older videos.`
+        : `Loaded all ${posts.length} videos returned by the YouTube Data API for this channel.`
+    };
+  }
+  try {
+    const posts = source.platform === 'tiktok'
+      ? await fetchTikTokPosts(source, env, fetchImpl)
+      : await fetchMetaPosts(source, env, fetchImpl);
+    return {
+      posts: posts.slice(0, capped), nextPageToken: '', hasMore: false,
+      loadRoute: `${source.platform}_official_api`,
+      note: `Loaded ${Math.min(posts.length, capped)} posts via the official ${source.platform} API for the authorized account.`
+    };
+  } catch (error) {
+    // No fake posts: the source is saved and the limitation is stated.
+    return {
+      posts: [], nextPageToken: '', hasMore: false, limited: true,
+      loadRoute: `${source.platform}_official_api`, note: error.message
+    };
+  }
 }
 
 export function dueSources(sources = [], now = new Date()) {
