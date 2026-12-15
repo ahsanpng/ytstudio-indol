@@ -16,7 +16,7 @@ import {
 } from './youtube.js';
 import {
   WATCHER_SECRET_KEYS, dueSources, fetchManualPost, fetchSourcePosts, generateAiPackage,
-  loadChannelPosts, nextSourceCheck, normalizePost, parseChannelUrl, pollRender,
+  loadChannelPosts, sourceCheckBlocker, publicAccountNote, nextSourceCheck, normalizePost, parseChannelUrl, pollRender,
   postDedupeKey, productionPackage, requestRender, resolveYouTubeChannelId,
   resolveYouTubeVideoChannel, validateSource, watcherStats
 } from './watcher.js';
@@ -1372,6 +1372,15 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   };
   const checkSource = async (req, source) => {
     const { resolved } = await resolveEnv(req.user.id);
+    const blocker = sourceCheckBlocker(source, resolved);
+    if (blocker && !source.fullAuto) {
+      // Someone else's public account: saved and watchable, no token demanded.
+      Object.assign(source, { loadNote: blocker, lastError: '', lastCheckedAt: now(),
+        nextCheckAt: nextSourceCheck(source, false), updatedAt: now() });
+      await req.store.saveSource(source);
+      return { source, fetched: 0, newPosts: 0, duplicates: 0, jobs: 0,
+        limited: true, needsVideoLinks: true, note: blocker, message: blocker };
+    }
     try {
       if (source.fullAuto) {
         const { result, ingest } = await loadIntoSource(req, source, { limit: 1000 });
@@ -1472,7 +1481,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       nextPageToken: result.nextPageToken || '', hasMore: Boolean(result.hasMore),
       loadRoute: result.loadRoute || source.loadRoute || '', loadNote: result.note || '',
       lastLoadedAt: now(), lastCheckedAt: now(),
-      lastError: result.limited ? result.note : '',
+      lastError: '',
       failureCount: result.limited ? Number(source.failureCount || 0) : 0,
       nextCheckAt: nextSourceCheck(source, false), updatedAt: now()
     });
@@ -1757,6 +1766,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const limit = source.fullAuto ? 1000
       : Math.max(1, Math.min(200, Number(req.body.limit) || 50));
     let note = '';
+    let limited = false;
+    let needsVideoLinks = false;
     let added = 0;
     let duplicates = 0;
     if (parsed.kind === 'post' && parsed.platform !== 'youtube') {
@@ -1765,7 +1776,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       added = ingest.saved.length;
       duplicates = ingest.duplicates;
       if (source.fullAuto) await queueLoadedPosts(req, source);
-      note = `Loaded this ${parsed.platform} post. Listing the whole account needs the official ${parsed.platform} API for an authorized account; paste post links or connect the account in Setup.${fetched.warning ? ` ${fetched.warning}` : ''}`;
+      note = `Loaded this ${parsed.platform} post into the grid. ${publicAccountNote(parsed.platform)}${fetched.warning ? ` ${fetched.warning}` : ''}`;
+      limited = parsed.platform !== 'youtube';
+      needsVideoLinks = limited;
       Object.assign(source, { loadNote: note, loadRoute: 'manual_post', hasMore: false, lastLoadedAt: now(), updatedAt: now() });
       await req.store.saveSource(source);
     } else {
@@ -1773,6 +1786,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       added = loaded.ingest.saved.length;
       duplicates = loaded.ingest.duplicates;
       note = loaded.result.note;
+      limited = Boolean(loaded.result.limited);
+      needsVideoLinks = Boolean(loaded.result.needsVideoLinks);
       if (parsed.kind === 'post') {
         // Ensure the pasted video itself is present even if it is old.
         const fetched = await fetchManualPost(parsed.postUrl, resolved, fetchImpl, source).catch(() => null);
@@ -1789,7 +1804,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const posts = all.slice(0, 200);
     res.json({
       ok: true, source, posts, count: posts.length, total: all.length,
-      added, duplicates, hasMore: Boolean(source.hasMore), note, message: note
+      added, duplicates, hasMore: Boolean(source.hasMore), limited, needsVideoLinks, note, message: note
     });
   }));
   app.get('/api/source-posts', route(async (req, res) => {
@@ -1807,18 +1822,21 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       posts = posts.filter(post =>
         `${post.title || ''} ${post.caption || ''} ${post.author || ''}`.toLowerCase().includes(search));
     }
-    const sort = String(req.query.sort || 'newest');
-    if (!['newest', 'oldest', 'views'].includes(sort)) {
-      throw fail('Sort must be newest, oldest, or views.', 400);
+    const sort = String(req.query.sort || 'all');
+    if (!['all', 'newest', 'oldest', 'views'].includes(sort)) {
+      throw fail('Sort must be all, newest, oldest, or views.', 400);
     }
-    posts = sort === 'oldest' ? oldestFirst(posts)
+    // 'all' (default): every loaded video, in loaded order, paginated.
+    posts = sort === 'all'
+      ? [...posts].sort((a, b) => new Date(a.fetchedAt || 0) - new Date(b.fetchedAt || 0) || String(a.id).localeCompare(String(b.id)))
+      : sort === 'oldest' ? oldestFirst(posts)
       : sort === 'views'
         ? [...posts].sort((a, b) => Number(b.metrics?.views || 0) - Number(a.metrics?.views || 0) || postTime(b) - postTime(a))
         : newestFirst(posts);
     const total = posts.length;
     const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    res.json({ ok: true, posts: posts.slice(offset, offset + limit), total, limit, offset });
+    res.json({ ok: true, posts: posts.slice(offset, offset + limit), total, limit, offset, sort, hasMore: offset + limit < total, nextOffset: offset + limit < total ? offset + limit : null });
   }));
   app.post('/api/sources/:id/load-more', route(async (req, res) => {
     const { source } = await findSource(req, req.params.id);
@@ -1922,7 +1940,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
         if (fetched.warning) warnings.push(fetched.warning);
       } catch (error) { errors.push({ url, error: error.message }); }
     }
-    const result = await ingestPosts(req, source, posts, { manual: req.body.autoCreateDraft !== false });
+    const result = await ingestPosts(req, source, posts, { manual: req.body.autoCreateDraft !== false, createJobs: req.body.autoCreateDraft !== false });
     res.status(201).json({
       ok: true, imported: result.saved.length, duplicates: result.duplicates,
       jobs: result.jobs.length, posts: result.saved, warnings, errors

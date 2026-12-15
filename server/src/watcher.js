@@ -286,9 +286,26 @@ async function fetchYouTubePosts(source, env, fetchImpl) {
   return page.posts;
 }
 
+
+// Public third-party accounts never need a token to be saved/watched. Tokens
+// are optional and only list videos for your own/authorized account.
+export function publicAccountNote(platform) {
+  if (platform === 'tiktok') {
+    return 'Account saved — no TikTok token needed. TikTok does not allow listing another person\'s videos through its official API without Research API approval, so videos cannot auto-load from the profile link alone. Working path: paste that account\'s video links below (one or many) and they load into the grid here.';
+  }
+  const name = platform === 'instagram' ? 'Instagram' : 'Facebook';
+  return `Account saved — no token needed. ${name} does not allow listing another person\'s posts through its official API without their authorization, so posts cannot auto-load from the profile link alone. Working path: paste post links below (one or many) and they load into the grid here.`;
+}
+export function sourceCheckBlocker(source, env = {}) {
+  if (source.platform === 'tiktok' && !env.TIKTOK_ACCESS_TOKEN) return publicAccountNote('tiktok');
+  if ((source.platform === 'instagram' || source.platform === 'facebook') &&
+      (!env.META_ACCESS_TOKEN || !source.accountId)) return publicAccountNote(source.platform);
+  return '';
+}
+
 async function fetchMetaPosts(source, env, fetchImpl) {
   if (!env.META_ACCESS_TOKEN) {
-    throw new Error('Facebook/Instagram account checks need META_ACCESS_TOKEN for a Page or Instagram account you manage. Public third-party accounts cannot be monitored without authorization; use manual post URL import instead.');
+    throw new Error(publicAccountNote(source.platform));
   }
   if (!source.accountId) {
     throw new Error(source.platform === 'instagram'
@@ -329,7 +346,7 @@ async function fetchMetaPosts(source, env, fetchImpl) {
 
 async function fetchTikTokPosts(source, env, fetchImpl) {
   if (!env.TIKTOK_ACCESS_TOKEN) {
-    throw new Error('TikTok account checks need TIKTOK_ACCESS_TOKEN from Login Kit/Display API for an authorized account. Third-party account monitoring needs TikTok Research API approval; use manual post URL import instead.');
+    throw new Error(publicAccountNote('tiktok'));
   }
   const url = new URL('https://open.tiktokapis.com/v2/video/list/');
   url.searchParams.set('fields', 'id,title,video_description,duration,cover_image_url,share_url,create_time,view_count,like_count,comment_count,share_count');
@@ -559,6 +576,13 @@ export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pa
         : `Loaded all ${posts.length} videos returned by the YouTube Data API for this channel.`
     };
   }
+  const blocker = sourceCheckBlocker(source, env);
+  if (blocker) {
+    return {
+      posts: [], nextPageToken: '', hasMore: false, limited: true, needsVideoLinks: true,
+      loadRoute: `${source.platform}_public_account`, note: blocker
+    };
+  }
   try {
     const posts = source.platform === 'tiktok'
       ? await fetchTikTokPosts(source, env, fetchImpl)
@@ -571,8 +595,9 @@ export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pa
   } catch (error) {
     // No fake posts: the source is saved and the limitation is stated.
     return {
-      posts: [], nextPageToken: '', hasMore: false, limited: true,
-      loadRoute: `${source.platform}_official_api`, note: error.message
+      posts: [], nextPageToken: '', hasMore: false, limited: true, needsVideoLinks: true,
+      loadRoute: `${source.platform}_official_api`,
+      note: `${publicAccountNote(source.platform)} (Official API said: ${error.message})`
     };
   }
 }

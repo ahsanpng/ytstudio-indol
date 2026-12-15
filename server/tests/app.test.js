@@ -430,11 +430,16 @@ test('watcher account checks use RSS and clear platform authorization errors', a
     const checked = await fetch(`${base}/api/sources/${youtube.id}/check`, { method: 'POST' }).then(r => r.json());
     assert.equal(checked.newPosts, 1);
     const instagram = await makeSource({ platform: 'instagram', handle: 'creator' });
-    const igCheck = await fetch(`${base}/api/sources/${instagram.id}/check`, { method: 'POST' });
-    assert.match((await igCheck.json()).error, /META_ACCESS_TOKEN|manual post URL/);
+    const igCheck = await fetch(`${base}/api/sources/${instagram.id}/check`, { method: 'POST' }).then(r => r.json());
+    assert.equal(igCheck.ok, true); // public account: saved, no token demanded
+    assert.equal(igCheck.needsVideoLinks, true);
+    assert.match(igCheck.note, /no token needed/i);
     const tiktok = await makeSource({ platform: 'tiktok', handle: 'creator' });
-    const ttCheck = await fetch(`${base}/api/sources/${tiktok.id}/check`, { method: 'POST' });
-    assert.match((await ttCheck.json()).error, /TIKTOK_ACCESS_TOKEN|Research API/);
+    const ttCheck = await fetch(`${base}/api/sources/${tiktok.id}/check`, { method: 'POST' }).then(r => r.json());
+    assert.equal(ttCheck.ok, true);
+    assert.equal(ttCheck.needsVideoLinks, true);
+    assert.match(ttCheck.note, /Research API/);
+    assert.doesNotMatch(ttCheck.note, /need TIKTOK_ACCESS_TOKEN/);
   }, { fetchImpl });
 });
 

@@ -153,7 +153,10 @@ test('RSS limited load, handle without key is honest 423, unsupported and TikTok
       .then(r => r.json());
     assert.equal(tiktok.ok, true);
     assert.equal(tiktok.total, 0); // no fake posts
-    assert.match(tiktok.note, /TIKTOK_ACCESS_TOKEN/);
+    assert.match(tiktok.note, /no TikTok token needed/i);
+    assert.match(tiktok.note, /Research API/);
+    assert.equal(tiktok.needsVideoLinks, true);
+    assert.equal(tiktok.limited, true);
   }, { env: {}, fetchImpl });
 });
 
@@ -425,5 +428,72 @@ test('copyright sourcePostId mode, media X-File-Name header, health message', as
     });
     assert.equal(upload.status, 501);
     assert.equal((await upload.json()).code, 'BLOB_NOT_CONFIGURED');
+  }, { env: {}, fetchImpl });
+});
+
+
+test('public TikTok account: save without token, bulk video links via oEmbed, dedupe, sort=all default', async () => {
+  const fetchImpl = async url => {
+    const text = String(url);
+    if (text.includes('tiktok.com/oembed')) {
+      const target = decodeURIComponent(new URL(text).searchParams.get('url'));
+      const id = target.match(/video\/(\d+)/)[1];
+      return jsonResponse({
+        title: `TikTok fact ${id}`, author_name: 'creator',
+        thumbnail_url: `https://example.com/tt${id}.jpg`, provider_name: 'TikTok'
+      });
+    }
+    throw new Error(`Unexpected fetch ${text}`);
+  };
+  await withServer(async (base, auth) => {
+    const loaded = await json(base, '/api/channels/load', auth, 'POST', {
+      url: 'https://www.tiktok.com/@creator'
+    }).then(r => r.json());
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.source.platform, 'tiktok');
+    assert.equal(loaded.needsVideoLinks, true);
+    assert.equal(loaded.total, 0);
+    const sourceId = loaded.source.id;
+
+    const links = [
+      'https://www.tiktok.com/@creator/video/111',
+      'https://www.tiktok.com/@creator/video/222',
+      'https://www.tiktok.com/@creator/video/111'
+    ].join('\n');
+    const imported = await json(base, '/api/source-posts/import', auth, 'POST', {
+      urls: links, sourceId, autoCreateDraft: false
+    }).then(r => r.json());
+    assert.equal(imported.imported, 2);
+    assert.equal(imported.duplicates, 1);
+    assert.equal(imported.jobs, 0); // grid-only load
+    assert.equal(imported.posts[0].thumbnailUrl, 'https://example.com/tt111.jpg');
+    assert.equal(imported.posts[0].author, 'creator');
+    assert.equal(imported.posts[0].processingState, 'loaded');
+
+    // Single TikTok video link via Paste channel link also loads.
+    const single = await json(base, '/api/channels/load', auth, 'POST', {
+      url: 'https://www.tiktok.com/@creator/video/333'
+    }).then(r => r.json());
+    assert.equal(single.added, 1);
+    assert.equal(single.total, 3);
+    assert.equal(single.needsVideoLinks, true);
+
+    const all = await json(base, `/api/source-posts?sourceId=${sourceId}`, auth).then(r => r.json());
+    assert.equal(all.sort, 'all'); // default shows every loaded video
+    assert.equal(all.total, 3);
+    assert.equal(all.posts.length, 3);
+    assert.equal(all.hasMore, false);
+    const pagedAll = await json(base, `/api/source-posts?sourceId=${sourceId}&sort=all&limit=2&offset=0`, auth).then(r => r.json());
+    assert.equal(pagedAll.posts.length, 2);
+    assert.equal(pagedAll.hasMore, true);
+    assert.equal(pagedAll.nextOffset, 2);
+    const rest = await json(base, `/api/source-posts?sourceId=${sourceId}&sort=all&limit=2&offset=2`, auth).then(r => r.json());
+    assert.equal(rest.posts.length, 1);
+    assert.equal(rest.hasMore, false);
+    for (const sort of ['newest', 'oldest', 'views']) {
+      const res = await json(base, `/api/source-posts?sourceId=${sourceId}&sort=${sort}`, auth).then(r => r.json());
+      assert.equal(res.total, 3, sort);
+    }
+    assert.equal((await json(base, `/api/source-posts?sort=bogus`, auth)).status, 400);
   }, { env: {}, fetchImpl });
 });
