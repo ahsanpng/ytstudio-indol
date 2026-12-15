@@ -32,6 +32,7 @@ import {
   convertShortsMedia, downloadMediaBuffer, extractAudioMedia, mediaId,
   mediaToolsStatus, probeMedia, thumbnailMedia
 } from './media.js';
+import { CLOUDINARY_KEYS, pingCloudinary, storageStatus, storeBuffer } from './storage.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
 const now = () => new Date().toISOString();
@@ -160,7 +161,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
 
   // --- Write-only secrets, encrypted at rest ---
   const SECRET_KEYS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'MONGODB_URI',
-    'TOKEN_ENCRYPTION_KEY', 'BLOB_READ_WRITE_TOKEN', 'CRON_SECRET', ...WATCHER_SECRET_KEYS];
+    'TOKEN_ENCRYPTION_KEY', ...CLOUDINARY_KEYS, 'BLOB_READ_WRITE_TOKEN', 'CRON_SECRET', ...WATCHER_SECRET_KEYS];
   const bootstrapKey = () => env.SECRET_MASTER_KEY || env.TOKEN_ENCRYPTION_KEY || '';
   const ephemeralKey = crypto.randomBytes(32).toString('base64');
   const secretMasterKey = () => bootstrapKey() || ephemeralKey;
@@ -214,9 +215,10 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       environment: env.VERCEL ? 'Vercel' : 'Local',
       productionSpec: PRODUCTION_SPEC,
       youtube,
-      env: { ...youtube.env, BLOB_READ_WRITE_TOKEN: Boolean(resolved.BLOB_READ_WRITE_TOKEN), CRON_SECRET: Boolean(resolved.CRON_SECRET) },
+      env: { ...youtube.env, BLOB_READ_WRITE_TOKEN: Boolean(resolved.BLOB_READ_WRITE_TOKEN), CRON_SECRET: Boolean(resolved.CRON_SECRET),
+        ...Object.fromEntries(CLOUDINARY_KEYS.map(key => [key, Boolean(resolved[key])])) },
       secretSources: sources, secretsPersistent: secretsPersistent(),
-      storage: { blobConfigured: Boolean(resolved.BLOB_READ_WRITE_TOKEN), fileUrlsSupported: true },
+      storage: storageStatus(resolved),
       mediaTools: await mediaToolsStatus(env),
       watcher: {
         youtubeApi: Boolean(resolved.YOUTUBE_API_KEY),
@@ -622,6 +624,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
         throw new Error('Provider URL must use HTTPS.');
       }
     }
+    if (key === 'CLOUDINARY_CLOUD_NAME' && !/^[a-z0-9][a-z0-9_-]*$/i.test(clean)) {
+      throw new Error('Cloud Name looks wrong. Copy it from the Cloudinary dashboard home page.');
+    }
     if (clean.length < 4) throw new Error('That value looks too short. Check and try again.');
     return clean;
   };
@@ -711,6 +716,11 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (key === 'TOKEN_ENCRYPTION_KEY') {
       const probe = decryptToken(encryptToken('probe', value), value);
       return res.json({ ok: probe === 'probe', result: 'Encryption key works for AES-256-GCM.' });
+    }
+    if (CLOUDINARY_KEYS.includes(key)) {
+      const { resolved } = await resolveEnv(req.user.id);
+      const merged = { ...resolved, [key]: value };
+      return res.json({ ok: true, result: await pingCloudinary(merged, fetchImpl) });
     }
     if (key === 'BLOB_READ_WRITE_TOKEN') return res.json({ ok: true, result: 'Storage token is present. It is verified on first file upload.' });
     if (key === 'RENDER_WORKER_URL') return res.json({ ok: true, result: 'Render worker URL format looks correct. It is verified when a job is sent.' });
@@ -2493,7 +2503,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     res.json({ ok: true, video: enrichVideo(video) });
   }));
   // Backend-owned media storage: the frontend POSTs the raw file here and
-  // never talks to Blob directly. Stores server-side via the Blob token;
+  // never talks to storage directly. Stores server-side in Cloudinary (Blob fallback);
   // without one it answers an honest 501 naming the missing setup.
   function rawMediaBody(req, res, next) { express.raw({ type: () => true, limit: '256mb' })(req, res, error => {
     if (error?.type === 'entity.too.large') {
@@ -2520,35 +2530,27 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     // Optional attach target must belong to the owner before anything stores.
     const video = req.query.videoId ? (await findVideo(req, String(req.query.videoId))).video : null;
     const { resolved } = await resolveEnv(req.user.id);
-    if (!resolved.BLOB_READ_WRITE_TOKEN) {
-      return res.status(501).json({
-        ok: false, code: 'BLOB_NOT_CONFIGURED', missing: ['BLOB_READ_WRITE_TOKEN'],
-        error: 'Media storage is not configured. Add BLOB_READ_WRITE_TOKEN to the backend Vercel environment (or Setup Secrets), redeploy, then upload again. No file was stored.'
-      });
-    }
-    const { put } = await import('@vercel/blob').catch(() => ({}));
-    if (!put) return res.status(501).json({ ok: false, error: 'Blob storage package is not installed in this deployment. No file was stored.' });
     const safeName = fileName.replace(/[^a-zA-Z0-9._-]+/g, '-');
-    let blob;
-    try {
-      blob = await put(`users/${req.user.id}/media/${safeName}`, buffer, {
-        access: 'public', contentType: allowedTypes[extension],
-        token: resolved.BLOB_READ_WRITE_TOKEN, addRandomSuffix: true
+    const stored = await storeBuffer(
+      { buffer, fileName: safeName, contentType: allowedTypes[extension], userId: req.user.id }, resolved, fetchImpl);
+    if (!stored) {
+      return res.status(501).json({
+        ok: false, code: 'STORAGE_NOT_CONFIGURED', missing: [...CLOUDINARY_KEYS],
+        error: 'Storage not connected.'
       });
-    } catch {
-      throw fail('Blob storage upload failed. Check BLOB_READ_WRITE_TOKEN on the backend and try again. No file was stored.', 502);
     }
     if (video) {
       Object.assign(video, {
         fileName, fileSize: buffer.length, fileType: allowedTypes[extension],
-        fileUrl: blob.url, blobUrl: blob.url
+        fileUrl: stored.url, blobUrl: stored.url,
+        storageProvider: stored.storage, storagePublicId: stored.publicId || ''
       });
       video.reference = videoReference(video);
       await req.store.saveVideo(video);
       await event(req, video.id, 'file_attached', fileName);
     }
     res.status(201).json({
-      ok: true, fileUrl: blob.url, storage: 'vercel-blob',
+      ok: true, fileUrl: stored.url, storage: stored.storage, publicId: stored.publicId || '',
       fileName, size: buffer.length, contentType: allowedTypes[extension],
       ...(video ? { video: enrichVideo(video) } : {})
     });
@@ -2559,17 +2561,11 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   // transformation plus copyright/fact-check gates before any upload.
   const storeMediaBuffer = async (req, buffer, fileName, contentType) => {
     const { resolved } = await resolveEnv(req.user.id);
-    if (!resolved.BLOB_READ_WRITE_TOKEN) return null;
-    const { put } = await import('@vercel/blob').catch(() => ({}));
-    if (!put) return null;
-    const blob = await put(`users/${req.user.id}/media/${fileName}`, buffer, {
-      access: 'public', contentType, token: resolved.BLOB_READ_WRITE_TOKEN, addRandomSuffix: true
-    }).catch(() => { throw fail('Blob storage upload failed. Check BLOB_READ_WRITE_TOKEN on the backend. No file was stored.', 502); });
-    return blob.url;
+    return storeBuffer({ buffer, fileName, contentType, userId: req.user.id }, resolved, fetchImpl);
   };
-  const blobMissing = res => res.status(501).json({
-    ok: false, code: 'BLOB_NOT_CONFIGURED', missing: ['BLOB_READ_WRITE_TOKEN'],
-    error: 'Media storage is not configured. Add BLOB_READ_WRITE_TOKEN to the backend Vercel environment (or Setup Secrets), redeploy, then try again. No file was stored.'
+  const storageMissing = res => res.status(501).json({
+    ok: false, code: 'STORAGE_NOT_CONFIGURED', missing: [...CLOUDINARY_KEYS],
+    error: 'Storage not connected.'
   });
   // Input is a pasted HTTPS file URL, or mediaId = one of the owner's videos.
   const mediaInput = async req => {
@@ -2587,11 +2583,12 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   }));
   app.post('/api/media/download', route(async (req, res) => {
     const media = await mediaInput(req);
-    const fileUrl = await storeMediaBuffer(req, media.buffer, media.fileName, media.contentType);
-    if (!fileUrl) return blobMissing(res);
+    const stored = await storeMediaBuffer(req, media.buffer, media.fileName, media.contentType);
+    if (!stored) return storageMissing(res);
     const record = {
-      id: mediaId(), fileName: media.fileName, fileUrl, size: media.buffer.length,
-      contentType: media.contentType, sourceUrl: media.sourceUrl, storage: 'vercel-blob',
+      id: mediaId(), fileName: media.fileName, fileUrl: stored.url, publicId: stored.publicId || '',
+      size: media.buffer.length,
+      contentType: media.contentType, sourceUrl: media.sourceUrl, storage: stored.storage,
       note: 'Downloaded for processing. Posting still needs AI transformation and copyright/fact-check gates.'
     };
     await event(req, null, 'media_downloaded', media.fileName);
@@ -2605,29 +2602,29 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   app.post('/api/media/tools/thumbnail', route(async (req, res) => {
     const media = await mediaInput(req);
     const image = await thumbnailMedia(media.buffer, media.extension, req.body?.atSeconds, env);
-    const fileUrl = await storeMediaBuffer(req, image, 'thumbnail.jpg', 'image/jpeg');
+    const stored = await storeMediaBuffer(req, image, 'thumbnail.jpg', 'image/jpeg');
     res.json({
       ok: true, size: image.length, contentType: 'image/jpeg',
-      ...(fileUrl ? { fileUrl, storage: 'vercel-blob' }
-        : { dataUrl: `data:image/jpeg;base64,${image.toString('base64')}`, storage: 'inline (Blob not configured)' })
+      ...(stored ? { fileUrl: stored.url, publicId: stored.publicId || '', storage: stored.storage }
+        : { dataUrl: `data:image/jpeg;base64,${image.toString('base64')}`, storage: 'inline (storage not connected)' })
     });
   }));
   app.post('/api/media/tools/extract-audio', route(async (req, res) => {
     const media = await mediaInput(req);
     const audio = await extractAudioMedia(media.buffer, media.extension, env);
-    const fileUrl = await storeMediaBuffer(req, audio, 'audio.mp3', 'audio/mpeg');
-    if (!fileUrl) return blobMissing(res);
-    res.status(201).json({ ok: true, fileUrl, fileName: 'audio.mp3', size: audio.length, contentType: 'audio/mpeg', storage: 'vercel-blob' });
+    const stored = await storeMediaBuffer(req, audio, 'audio.mp3', 'audio/mpeg');
+    if (!stored) return storageMissing(res);
+    res.status(201).json({ ok: true, fileUrl: stored.url, publicId: stored.publicId || '', fileName: 'audio.mp3', size: audio.length, contentType: 'audio/mpeg', storage: stored.storage });
   }));
   app.post('/api/media/tools/convert', route(async (req, res) => {
     const media = await mediaInput(req);
     const converted = await convertShortsMedia(media.buffer, media.extension, env);
-    const fileUrl = await storeMediaBuffer(req, converted, 'shorts-1080x1920.mp4', 'video/mp4');
-    if (!fileUrl) return blobMissing(res);
+    const stored = await storeMediaBuffer(req, converted, 'shorts-1080x1920.mp4', 'video/mp4');
+    if (!stored) return storageMissing(res);
     await event(req, null, 'media_converted', media.fileName);
     res.status(201).json({
-      ok: true, fileUrl, fileName: 'shorts-1080x1920.mp4', size: converted.length,
-      contentType: 'video/mp4', storage: 'vercel-blob', width: 1080, height: 1920
+      ok: true, fileUrl: stored.url, publicId: stored.publicId || '', fileName: 'shorts-1080x1920.mp4', size: converted.length,
+      contentType: 'video/mp4', storage: stored.storage, width: 1080, height: 1920
     });
   }));
   // Optional Vercel Blob client-upload token endpoint (API clients only;
@@ -2637,7 +2634,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (!resolved.BLOB_READ_WRITE_TOKEN) {
       return res.status(400).json({
         ok: false,
-        error: 'Vercel Blob is not configured. Add BLOB_READ_WRITE_TOKEN in Vercel, or paste an accessible HTTPS file URL instead.'
+        error: 'Storage not connected.'
       });
     }
     const { handleUpload } = await import('@vercel/blob/client').catch(() => ({}));

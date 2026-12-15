@@ -80,7 +80,7 @@ test('download validation rejects bad URLs and non-media files', async () => {
     const noBlob = await post(base, '/api/media/download', auth, { url: 'https://example.com/sample.mp4' });
     if (hasFfmpeg) {
       assert.equal(noBlob.status, 501);
-      assert.equal((await noBlob.json()).code, 'BLOB_NOT_CONFIGURED');
+      assert.equal((await noBlob.json()).code, 'STORAGE_NOT_CONFIGURED');
     }
     const unauth = await fetch(`${base}/api/media/tools/status`);
     assert.equal(unauth.status, 401);
@@ -106,10 +106,10 @@ test('probe, thumbnail, audio, and convert work on a generated sample', { skip: 
     // after processing, which still proves ffmpeg ran without error.
     const audio = await post(base, '/api/media/tools/extract-audio', auth, { url });
     assert.equal(audio.status, 501);
-    assert.equal((await audio.json()).code, 'BLOB_NOT_CONFIGURED');
+    assert.equal((await audio.json()).code, 'STORAGE_NOT_CONFIGURED');
     const convert = await post(base, '/api/media/tools/convert', auth, { url });
     assert.equal(convert.status, 501);
-    assert.equal((await convert.json()).code, 'BLOB_NOT_CONFIGURED');
+    assert.equal((await convert.json()).code, 'STORAGE_NOT_CONFIGURED');
   });
 });
 

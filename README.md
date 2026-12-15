@@ -26,9 +26,9 @@ keep device backups, or upload to Blob directly.
 - **Media**: `POST /api/media/upload?filename=name.mp4&contentType=video/mp4`
   (filename also accepted via URI-encoded `X-File-Name` header; optional
   `&videoId=` to attach) takes the raw file body (MP4/MOV/WebM,
-  256 MB cap) and stores it server-side via `BLOB_READ_WRITE_TOKEN`,
-  returning `{ok, fileUrl, storage}`. Without the token it answers 501 JSON
-  naming the missing setup — never a fake success.
+  256 MB cap) and stores it server-side in Cloudinary (Vercel Blob fallback),
+  returning `{ok, fileUrl, publicId, storage}`. Without storage it answers
+  501 `Storage not connected.` — never a fake success.
 - **Workspace backup/restore**: `GET /api/workspace/export` and
   `POST /api/workspace/import` are owner-scoped and secret-free (passwords,
   secrets, API keys, sessions, and YouTube tokens are never exported or
@@ -168,8 +168,9 @@ Bootstrap (required before first real use):
 - `GOOGLE_REDIRECT_URI=https://ytstudiopng.vercel.app/api/youtube/callback`
 
 Optional, managed later in the app's Setup page where supported:
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BLOB_READ_WRITE_TOKEN`
-(required for `POST /api/media/upload`), `YOUTUBE_API_KEY`, `META_APP_ID`,
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` (primary video storage;
+videos live in Cloudinary), `BLOB_READ_WRITE_TOKEN` (optional fallback), `YOUTUBE_API_KEY`, `META_APP_ID`,
 `META_APP_SECRET`, `META_ACCESS_TOKEN`, `TIKTOK_CLIENT_KEY`,
 `TIKTOK_CLIENT_SECRET`, `TIKTOK_ACCESS_TOKEN`, `AI_API_KEY`,
 `RENDER_WORKER_URL`, `RENDER_WORKER_SECRET`, `COPYRIGHT_PROVIDER_URL`,
@@ -182,13 +183,13 @@ Backend-owned media processing (`server/src/media.js`), using the
 `ffmpeg-static` binary (override with `FFMPEG_PATH`; `FFPROBE_PATH` optional,
 probe falls back to parsing `ffmpeg -i`). Endpoints (auth, owner-scoped):
 `GET /api/media/tools/status`, `POST /api/media/download` (HTTPS file URL →
-Blob storage), `POST /api/media/tools/probe`, `.../thumbnail`,
+Cloudinary/Blob storage), `POST /api/media/tools/probe`, `.../thumbnail`,
 `.../extract-audio`, `.../convert` (1080×1920 9:16 H.264/AAC Shorts MP4).
 Inputs are a pasted HTTPS file URL or `mediaId` of an owner's video.
 Limits, honestly: 100 MB max input/output, 55 s tool timeout, temp files
 deleted after each job. On Vercel the ffmpeg binary adds ~77 MB to the
 function bundle and Hobby functions have short execution limits, so long
-conversions can time out there; outputs need `BLOB_READ_WRITE_TOKEN`
+conversions can time out there; outputs need Cloudinary (or Blob) storage
 (thumbnail returns an inline image without it). Downloaded source media is
 never posted as-is — AI transformation and copyright/fact-check gates still
 apply before any upload.
@@ -207,3 +208,15 @@ npm install
 npm test
 npm start   # listens on PORT (default 5000)
 ```
+
+## Video storage (Cloudinary)
+
+Videos are stored in Cloudinary. Set `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in the backend Vercel
+environment or in the app's Setup Secrets (write-only, masked; Test pings
+Cloudinary). Uploads use signed REST calls
+(`api.cloudinary.com/v1_1/<cloud>/video/upload`, SHA1 signature) from
+`server/src/storage.js`; the returned `secure_url` and `public_id` are saved
+on media/video records. Fallback order: Cloudinary, then Vercel Blob
+(`BLOB_READ_WRITE_TOKEN`), else honest 501 `Storage not connected.`
+`GET /api/health` reports `system.storage` provider + configured booleans only.

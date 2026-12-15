@@ -446,10 +446,10 @@ test('media upload validates type and answers honest 501 when Blob is not config
     assert.equal(notConfigured.status, 501);
     const body = await notConfigured.json();
     assert.equal(body.ok, false);
-    assert.equal(body.code, 'BLOB_NOT_CONFIGURED');
-    assert.deepEqual(body.missing, ['BLOB_READ_WRITE_TOKEN']);
-    assert.match(body.error, /BLOB_READ_WRITE_TOKEN/);
-    assert.match(body.error, /No file was stored/);
+    assert.equal(body.code, 'STORAGE_NOT_CONFIGURED');
+    assert.deepEqual(body.missing, ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET']);
+    assert.equal(body.error, 'Storage not connected.');
+    assert.equal(body.error, 'Storage not connected.');
 
     const badType = await upload('/api/media/upload?filename=notes.txt&contentType=text/plain',
       { ...auth, 'Content-Type': 'text/plain' }, Buffer.from('hello'));

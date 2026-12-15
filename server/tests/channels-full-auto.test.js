@@ -427,7 +427,7 @@ test('copyright sourcePostId mode, media X-File-Name header, health message', as
       body: Buffer.from('fake-video-bytes')
     });
     assert.equal(upload.status, 501);
-    assert.equal((await upload.json()).code, 'BLOB_NOT_CONFIGURED');
+    assert.equal((await upload.json()).code, 'STORAGE_NOT_CONFIGURED');
   }, { env: {}, fetchImpl });
 });
 

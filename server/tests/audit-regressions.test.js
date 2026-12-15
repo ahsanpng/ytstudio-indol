@@ -271,7 +271,7 @@ test('frontend routes exist: auth-required is 401, missing resource is a clear J
     // Blob upload without token: honest 400, not 404/403.
     const blob = await json(base, '/api/blob/upload', auth, 'POST', {});
     assert.equal(blob.status, 400);
-    assert.match((await blob.json()).error, /Blob is not configured/);
+    assert.match((await blob.json()).error, /Storage not connected./);
     // Secrets test for an unconfigured key: clear 400.
     const secretTest = await json(base, '/api/secrets/AI_API_KEY/test', auth, 'POST', {});
     assert.equal(secretTest.status, 400);

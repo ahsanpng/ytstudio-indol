@@ -14,6 +14,7 @@ const videoSchema = new mongoose.Schema({
   reference: { type: String, required: true },
   ownerId: { type: String, index: true },
   fileName: String, filePath: String, fileUrl: String, blobUrl: String, fileSize: Number, fileType: String,
+  storageProvider: String, storagePublicId: String,
   title: { type: String, required: true, maxlength: 100 },
   description: { type: String, default: '' }, tags: { type: [String], default: [] },
   category: { type: String, enum: CATEGORIES, default: 'History' },
