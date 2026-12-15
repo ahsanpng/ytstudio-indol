@@ -1,0 +1,15 @@
+# Secrets and local data
+.env
+*.sqlite3
+*.db
+
+# Dependencies and builds
+node_modules/
+dist/
+coverage/
+
+# Videos and generated media
+*.mp4
+*.mov
+*.mkv
+*.webm
