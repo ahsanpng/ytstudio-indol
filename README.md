@@ -100,12 +100,14 @@ Paste a channel link; the backend loads that account's videos inside the app.
   profile/post/reel, Facebook Page/video). YouTube handles resolve to channel
   IDs server-side via the Data API (`channels?forHandle`) when
   `YOUTUBE_API_KEY` is set; without a key a handle/video link returns a clear
-  423 (paste the channel ID URL or add the key — never fake data). With a key,
+  423 when yt-dlp is unavailable (paste the channel ID URL or add the key —
+  never fake data). With a key,
   uploads load via playlistItems pagination (up to 200 per request,
   `nextPageToken` stored on the source); without one, channel RSS loads the
   latest ~15 and the response `note` labels it limited. TikTok/Instagram/
-  Facebook public profile links load best-effort from the public profile
-  page; if nothing loads, the account is saved (`note: "Account saved."`,
+  Facebook public profile links are listed by the system itself with yt-dlp
+  (see below), falling back to the public profile page; if nothing loads,
+  the account is saved (`note: "Account saved."`,
   `needsVideoLinks: true`) with no fake posts, and pasted video/post links
   load into the grid. Source accounts dedupe per owner + platform +
   external ID/handle/URL; posts dedupe by platform + external ID, refreshing
@@ -187,6 +189,24 @@ conversions can time out there; outputs need Cloudinary (or Blob) storage
 (thumbnail returns an inline image without it). Downloaded source media is
 never posted as-is — AI transformation and copyright/fact-check gates still
 apply before any upload.
+
+## yt-dlp account extraction
+
+The system itself extracts an account's videos (`server/src/ytdlp.js`, binary
+from the `youtube-dl-exec` package, ~3 MB; override with `YTDLP_PATH`,
+disable with `YTDLP_ENABLED=false`). Pasting a TikTok/Instagram/Facebook
+profile link (or a YouTube channel/@handle without an API key) runs
+`yt-dlp --flat-playlist --dump-json` bounded to 1000 items and a 120 s
+timeout, saving id/title/caption/views/duration/date/thumbnail for every
+video with dedupe and oldest-first queueing. Load-more and check re-run the
+listing and append only new videos. Any yt-dlp failure falls back to the
+existing public-page/official-API routes with short copy only. The
+management download stage uses yt-dlp to download a source video (≤1080p,
+100 MB cap, 180 s timeout) into Cloudinary for reference/processing; it is
+never posted as-is. `GET /api/health` reports `system.ytdlp
+{available, version}`. Note: the packaged yt-dlp is a Python zipapp, so the
+deployment needs `python3` on PATH (or set `YTDLP_PATH` to a standalone
+binary); Vercel function time limits can cut long listings/downloads.
 
 ## Cron
 

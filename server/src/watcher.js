@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { listAccountVideos } from './ytdlp.js';
 
 export const SOURCE_PLATFORMS = ['tiktok', 'youtube', 'instagram', 'facebook'];
 export const AI_JOB_STAGES = [
@@ -461,7 +462,55 @@ async function fetchTikTokPosts(source, env, fetchImpl) {
   }, source));
 }
 
-export async function fetchSourcePosts(source, env = {}, fetchImpl = fetch) {
+export function profileUrlFor(source) {
+  const handle = clean(source.handle).replace(/^@/, '');
+  if (source.platform === 'tiktok') return handle ? `https://www.tiktok.com/@${handle}` : clean(source.profileUrl);
+  if (source.platform === 'instagram') return handle ? `https://www.instagram.com/${handle}/` : clean(source.profileUrl);
+  if (source.platform === 'facebook') {
+    return handle ? `https://www.facebook.com/${handle}`
+      : source.accountId ? `https://www.facebook.com/profile.php?id=${source.accountId}` : clean(source.profileUrl);
+  }
+  if (source.platform === 'youtube') {
+    if (/^UC[\w-]{20,}$/.test(source.accountId || '')) return `https://www.youtube.com/channel/${source.accountId}/videos`;
+    if (handle) return `https://www.youtube.com/@${handle}/videos`;
+    const base = clean(source.profileUrl).replace(/\/+$/, '');
+    return base ? `${base}/videos` : '';
+  }
+  return clean(source.profileUrl);
+}
+
+// yt-dlp flat-playlist entries -> normalized source posts (dedupe/markers
+// are handled by ingest; queue order is oldest-first by publishedAt).
+export function ytdlpEntriesToPosts(entries, source) {
+  return entries.map(entry => normalizePost({
+    platform: source.platform, externalId: entry.externalId, url: entry.url,
+    title: clampWords(entry.title, 18) || `${source.platform} video ${entry.externalId}`,
+    caption: entry.description || entry.title, description: entry.description,
+    author: entry.author || source.handle || source.name,
+    publishedAt: entry.publishedAt, thumbnailUrl: entry.thumbnailUrl,
+    metrics: {
+      views: entry.views, likes: entry.likes, comments: entry.comments,
+      durationSeconds: entry.durationSeconds
+    },
+    raw: { route: 'ytdlp_flat_playlist' }
+  }, source)).filter(post => post.externalId && post.url);
+}
+
+// The system itself lists the account's videos with yt-dlp. Returns null
+// when yt-dlp is disabled/unavailable/fails so callers fall back silently.
+export async function fetchYtdlpPosts(source, env = {}, runner = null, limit = 1000) {
+  if (!runner || env.YTDLP_ENABLED === 'false') return null;
+  const profileUrl = profileUrlFor(source);
+  if (!profileUrl) return null;
+  try {
+    const { entries, hasMore } = await listAccountVideos(profileUrl, { limit, env, runner });
+    const posts = ytdlpEntriesToPosts(entries, source)
+      .filter(post => postMatchesFilters(post, source));
+    return posts.length ? { posts, hasMore } : null;
+  } catch { return null; }
+}
+
+export async function fetchSourcePosts(source, env = {}, fetchImpl = fetch, runner = null) {
   let posts;
   if (source.platform === 'youtube') posts = await fetchYouTubePosts(source, env, fetchImpl);
   else if (source.platform === 'facebook' || source.platform === 'instagram') posts = await fetchMetaPosts(source, env, fetchImpl);
@@ -623,11 +672,22 @@ export async function resolveYouTubeVideoChannel(videoId, env = {}, fetchImpl = 
     : 'Loading a channel from a video link needs YOUTUBE_API_KEY in Setup Secrets, or paste the channel link (youtube.com/channel/UC...) instead.', 423);
 }
 
-// Load one batch of an account's posts. YouTube: Data API uploads pagination
-// with a key, channel RSS (latest ~15, labelled limited) without one. Other
-// platforms: official API for authorized accounts only, honest note otherwise.
-export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pageToken = '', limit = 50 } = {}) {
+// Load one batch of an account's posts. The system itself lists ALL videos
+// with yt-dlp (flat playlist, bounded) for TikTok/Instagram/Facebook and
+// YouTube without an API key; YouTube with a key keeps Data API pagination.
+// Any yt-dlp failure falls back to the existing public/official routes.
+export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pageToken = '', limit = 50, runner = null } = {}) {
   const capped = Math.max(1, Math.min(1000, Number(limit) || 50));
+  if (!(source.platform === 'youtube' && env.YOUTUBE_API_KEY)) {
+    const listed = await fetchYtdlpPosts(source, env, runner, capped);
+    if (listed) {
+      return {
+        posts: listed.posts, nextPageToken: '', hasMore: listed.hasMore,
+        limited: false, needsVideoLinks: false, loadRoute: 'ytdlp_flat_playlist',
+        note: `Loaded ${listed.posts.length} videos.`
+      };
+    }
+  }
   if (source.platform === 'youtube') {
     const channelId = await resolveYouTubeChannel(source, env, fetchImpl);
     if (!env.YOUTUBE_API_KEY) {

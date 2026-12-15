@@ -31,6 +31,7 @@ import {
   mediaToolsStatus, probeMedia, thumbnailMedia
 } from './media.js';
 import { CLOUDINARY_KEYS, pingCloudinary, storageStatus, storeBuffer } from './storage.js';
+import { downloadWithYtdlp, runYtdlp, ytdlpStatus } from './ytdlp.js';
 import {
   MANAGEMENT_STAGES, adaptGeneratedSeo, backoffMs, extractSourceSeo, overviewCounts
 } from './management.js';
@@ -87,6 +88,10 @@ const factStatus = (source1, source2, requested) => {
 export function createApp(baseStore = new MemoryStore(), options = {}) {
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
+  // yt-dlp lists/downloads account videos itself. When fetch is mocked in
+  // tests, yt-dlp stays off unless a runner is injected explicitly.
+  const ytdlpRunner = options.ytdlpRunner !== undefined ? options.ytdlpRunner
+    : options.fetchImpl ? null : runYtdlp;
   const app = express();
   app.use(cors({ origin: process.env.CLIENT_ORIGIN || true }));
   app.use(express.json({ limit: '5mb' })); // Workspace backups can exceed 1 MB.
@@ -222,6 +227,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       secretSources: sources, secretsPersistent: secretsPersistent(),
       storage: storageStatus(resolved),
       mediaTools: await mediaToolsStatus(env),
+      ytdlp: ytdlpRunner ? await ytdlpStatus(env, ytdlpRunner)
+        : { available: false, version: null },
       watcher: {
         youtubeApi: Boolean(resolved.YOUTUBE_API_KEY),
         meta: Boolean(resolved.META_ACCESS_TOKEN),
@@ -1289,6 +1296,14 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   const checkSource = async (req, source) => {
     const { resolved } = await resolveEnv(req.user.id);
     const blocker = sourceCheckBlocker(source, resolved);
+    if (ytdlpRunner && !(source.platform === 'youtube' && resolved.YOUTUBE_API_KEY)) {
+      // System lists the account itself with yt-dlp; dedupe appends only new.
+      const { result, ingest } = await loadIntoSource(req, source, { limit: 1000 });
+      return { source, fetched: result.posts.length, newPosts: ingest.saved.length,
+        duplicates: ingest.duplicates, jobs: 0, limited: Boolean(result.limited),
+        needsVideoLinks: Boolean(result.needsVideoLinks), note: result.note, message: result.note,
+        hasMore: result.hasMore };
+    }
     if (blocker && !source.fullAuto) {
       // Public account: best-effort auto-load, silent paste-links fallback.
       const { result, ingest } = await loadIntoSource(req, source, { limit: 50 });
@@ -1388,7 +1403,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   // Load a batch into a source: deduped ingest, no jobs created for browsing.
   const loadIntoSource = async (req, source, { limit = 50, pageToken = '' } = {}) => {
     const { resolved } = await resolveEnv(req.user.id);
-    const result = await loadChannelPosts(source, resolved, fetchImpl, { limit, pageToken });
+    const result = await loadChannelPosts(source, resolved, fetchImpl, { limit, pageToken, runner: ytdlpRunner });
     const ingest = await ingestPosts(req, source, result.posts, { createJobs: false });
     Object.assign(source, {
       accountId: result.channelId || source.accountId,
@@ -1741,13 +1756,15 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (item.stage === 'needs_check' && item.resumeStage !== 'rendering') return item;
     let attemptedStage = item.stage || 'loaded';
     try {
-      // 1) Download the source file for reference when a direct file URL
-      // exists. The recreate step never needs or reuses this file.
+      // 1) Download the source file for reference: direct file URL, else
+      // yt-dlp downloads the post video itself. Stored in Cloudinary for
+      // reference/processing only; recreate never reuses or posts it as-is.
       if (!['stored', 'unavailable'].includes(item.download?.status)) {
         attemptedStage = 'downloading';
         const mediaUrl = String(post.mediaUrl || '').trim();
         const directFile = /^https:\/\//i.test(mediaUrl) && /\.(mp4|mov|webm|mkv)(\?|#|$)/i.test(mediaUrl);
-        if (!directFile) {
+        const canYtdlp = Boolean(ytdlpRunner && resolved.YTDLP_ENABLED !== 'false' && post.url);
+        if (!directFile && !canYtdlp) {
           item.download = {
             status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
             note: mediaUrl
@@ -1761,12 +1778,26 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
             status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
             note: 'Storage not connected (Cloudinary or Blob), so the source file was not stored. AI recreate proceeds from topic and SEO only.'
           };
-          await setManagementStage(req, item, 'downloading', 'Direct source file found, but storage is not connected.');
+          await setManagementStage(req, item, 'downloading', 'Source file found, but storage is not connected.');
           await setManagementStage(req, item, 'downloaded', item.download.note);
         } else {
           item.download = { ...(item.download || {}), status: 'downloading', note: '' };
           await setManagementStage(req, item, 'downloading', 'Downloading the source file to storage for reference only.');
-          const media = await downloadMediaBuffer(mediaUrl, fetchImpl);
+          let media = null;
+          if (directFile) {
+            media = await downloadMediaBuffer(mediaUrl, fetchImpl);
+          } else {
+            try {
+              media = await downloadWithYtdlp(post.url, { env: resolved, runner: ytdlpRunner });
+            } catch {
+              item.download = {
+                status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
+                note: 'yt-dlp could not download this source video. AI recreate proceeds from topic and SEO only and never reuses source media.'
+              };
+              await setManagementStage(req, item, 'downloaded', item.download.note);
+            }
+          }
+          if (media) {
           const storedFile = await storeBuffer(
             { buffer: media.buffer, fileName: media.fileName, contentType: media.contentType, userId: req.user.id },
             resolved, fetchImpl);
@@ -1783,6 +1814,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
             };
           }
           await setManagementStage(req, item, 'downloaded', item.download.note);
+          }
         }
       } else if (['loaded', 'downloading'].includes(item.stage)) {
         await setManagementStage(req, item, 'downloaded', item.download.note || 'Source download step already done.');
@@ -2190,9 +2222,10 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       accountId = channel.channelId;
       name = channel.channelTitle || name;
       profileUrl = `https://www.youtube.com/channel/${accountId}`;
-    } else if (parsed.platform === 'youtube') {
+    } else if (parsed.platform === 'youtube' && !(ytdlpRunner && !resolved.YOUTUBE_API_KEY)) {
       // Resolve handle -> channel ID up front (423 with clear guidance when
       // no API key), so dedupe matches channel-ID loads of the same account.
+      // With yt-dlp the system lists the @handle channel itself, no key.
       accountId = await resolveYouTubeChannelId({ handle, accountId, profileUrl }, resolved, fetchImpl);
     }
     let source = (data.sources || []).find(item => item.platform === parsed.platform &&
@@ -2219,8 +2252,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       source.profileUrl = source.profileUrl || profileUrl;
       await req.store.saveSource(source);
     }
-    const limit = source.fullAuto ? 1000
-      : Math.max(1, Math.min(200, Number(req.body.limit) || 50));
+    // Load ALL account videos by default (bounded at 1000).
+    const limit = Math.max(1, Math.min(1000, Number(req.body.limit) || 1000));
     let note = '';
     let limited = false;
     let needsVideoLinks = false;
@@ -2305,8 +2338,14 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       const note = 'All videos returned by the YouTube Data API are already loaded. Refresh the source to check for new uploads.';
       return res.json({ ok: true, source, added: 0, total, hasMore: false, note, message: note });
     }
+    // yt-dlp has no page token: re-list with a larger bound, dedupe appends
+    // only the older/new videos not already loaded.
+    const existing = (await req.store.dashboard()).sourcePosts
+      ?.filter(p => p.sourceId === source.id).length || 0;
     const { result, ingest } = await loadIntoSource(req, source, {
-      limit, pageToken: source.nextPageToken || ''
+      limit: source.loadRoute === 'ytdlp_flat_playlist'
+        ? Math.min(1000, existing + limit) : limit,
+      pageToken: source.nextPageToken || ''
     });
     const data = await req.store.dashboard();
     const total = (data.sourcePosts || []).filter(p => p.sourceId === source.id).length;
