@@ -28,6 +28,10 @@ import {
   TEMPLATE_LABEL, bulkValidate, metadataScore, normalizeBulkRow, scriptCheck, titleVariations
 } from './tools.js';
 import { buildWorkspaceExport, prepareWorkspaceImport } from './workspace.js';
+import {
+  convertShortsMedia, downloadMediaBuffer, extractAudioMedia, mediaId,
+  mediaToolsStatus, probeMedia, thumbnailMedia
+} from './media.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
 const now = () => new Date().toISOString();
@@ -213,6 +217,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       env: { ...youtube.env, BLOB_READ_WRITE_TOKEN: Boolean(resolved.BLOB_READ_WRITE_TOKEN), CRON_SECRET: Boolean(resolved.CRON_SECRET) },
       secretSources: sources, secretsPersistent: secretsPersistent(),
       storage: { blobConfigured: Boolean(resolved.BLOB_READ_WRITE_TOKEN), fileUrlsSupported: true },
+      mediaTools: await mediaToolsStatus(env),
       watcher: {
         youtubeApi: Boolean(resolved.YOUTUBE_API_KEY),
         meta: Boolean(resolved.META_ACCESS_TOKEN),
@@ -2546,6 +2551,83 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       ok: true, fileUrl: blob.url, storage: 'vercel-blob',
       fileName, size: buffer.length, contentType: allowedTypes[extension],
       ...(video ? { video: enrichVideo(video) } : {})
+    });
+  }));
+  // --- ffmpeg media tool (backend-owned) ---
+  // Downloads/processing are for the user's own or rendered files. Downloaded
+  // source media is never posted as-is: it still goes through AI
+  // transformation plus copyright/fact-check gates before any upload.
+  const storeMediaBuffer = async (req, buffer, fileName, contentType) => {
+    const { resolved } = await resolveEnv(req.user.id);
+    if (!resolved.BLOB_READ_WRITE_TOKEN) return null;
+    const { put } = await import('@vercel/blob').catch(() => ({}));
+    if (!put) return null;
+    const blob = await put(`users/${req.user.id}/media/${fileName}`, buffer, {
+      access: 'public', contentType, token: resolved.BLOB_READ_WRITE_TOKEN, addRandomSuffix: true
+    }).catch(() => { throw fail('Blob storage upload failed. Check BLOB_READ_WRITE_TOKEN on the backend. No file was stored.', 502); });
+    return blob.url;
+  };
+  const blobMissing = res => res.status(501).json({
+    ok: false, code: 'BLOB_NOT_CONFIGURED', missing: ['BLOB_READ_WRITE_TOKEN'],
+    error: 'Media storage is not configured. Add BLOB_READ_WRITE_TOKEN to the backend Vercel environment (or Setup Secrets), redeploy, then try again. No file was stored.'
+  });
+  // Input is a pasted HTTPS file URL, or mediaId = one of the owner's videos.
+  const mediaInput = async req => {
+    let url = String(req.body?.url || '').trim();
+    if (!url && req.body?.mediaId) {
+      const { video } = await findVideo(req, String(req.body.mediaId));
+      url = video.blobUrl || video.fileUrl || '';
+      if (!url) throw fail('That video has no stored file URL yet. Paste an HTTPS file URL instead.', 400);
+    }
+    if (!url) throw fail('Paste an HTTPS video file URL.', 400);
+    return downloadMediaBuffer(url, fetchImpl);
+  };
+  app.get('/api/media/tools/status', route(async (req, res) => {
+    res.json({ ok: true, ...(await mediaToolsStatus(env)) });
+  }));
+  app.post('/api/media/download', route(async (req, res) => {
+    const media = await mediaInput(req);
+    const fileUrl = await storeMediaBuffer(req, media.buffer, media.fileName, media.contentType);
+    if (!fileUrl) return blobMissing(res);
+    const record = {
+      id: mediaId(), fileName: media.fileName, fileUrl, size: media.buffer.length,
+      contentType: media.contentType, sourceUrl: media.sourceUrl, storage: 'vercel-blob',
+      note: 'Downloaded for processing. Posting still needs AI transformation and copyright/fact-check gates.'
+    };
+    await event(req, null, 'media_downloaded', media.fileName);
+    res.status(201).json({ ok: true, media: record });
+  }));
+  app.post('/api/media/tools/probe', route(async (req, res) => {
+    const media = await mediaInput(req);
+    const probe = await probeMedia(media.buffer, media.extension, env);
+    res.json({ ok: true, fileName: media.fileName, probe });
+  }));
+  app.post('/api/media/tools/thumbnail', route(async (req, res) => {
+    const media = await mediaInput(req);
+    const image = await thumbnailMedia(media.buffer, media.extension, req.body?.atSeconds, env);
+    const fileUrl = await storeMediaBuffer(req, image, 'thumbnail.jpg', 'image/jpeg');
+    res.json({
+      ok: true, size: image.length, contentType: 'image/jpeg',
+      ...(fileUrl ? { fileUrl, storage: 'vercel-blob' }
+        : { dataUrl: `data:image/jpeg;base64,${image.toString('base64')}`, storage: 'inline (Blob not configured)' })
+    });
+  }));
+  app.post('/api/media/tools/extract-audio', route(async (req, res) => {
+    const media = await mediaInput(req);
+    const audio = await extractAudioMedia(media.buffer, media.extension, env);
+    const fileUrl = await storeMediaBuffer(req, audio, 'audio.mp3', 'audio/mpeg');
+    if (!fileUrl) return blobMissing(res);
+    res.status(201).json({ ok: true, fileUrl, fileName: 'audio.mp3', size: audio.length, contentType: 'audio/mpeg', storage: 'vercel-blob' });
+  }));
+  app.post('/api/media/tools/convert', route(async (req, res) => {
+    const media = await mediaInput(req);
+    const converted = await convertShortsMedia(media.buffer, media.extension, env);
+    const fileUrl = await storeMediaBuffer(req, converted, 'shorts-1080x1920.mp4', 'video/mp4');
+    if (!fileUrl) return blobMissing(res);
+    await event(req, null, 'media_converted', media.fileName);
+    res.status(201).json({
+      ok: true, fileUrl, fileName: 'shorts-1080x1920.mp4', size: converted.length,
+      contentType: 'video/mp4', storage: 'vercel-blob', width: 1080, height: 1920
     });
   }));
   // Optional Vercel Blob client-upload token endpoint (API clients only;

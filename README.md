@@ -176,6 +176,23 @@ Optional, managed later in the app's Setup page where supported:
 `COPYRIGHT_PROVIDER_API_KEY` (optional external copyright fingerprint check;
 without it the local checker still runs and `providerConfigured` is false).
 
+## ffmpeg media tool
+
+Backend-owned media processing (`server/src/media.js`), using the
+`ffmpeg-static` binary (override with `FFMPEG_PATH`; `FFPROBE_PATH` optional,
+probe falls back to parsing `ffmpeg -i`). Endpoints (auth, owner-scoped):
+`GET /api/media/tools/status`, `POST /api/media/download` (HTTPS file URL →
+Blob storage), `POST /api/media/tools/probe`, `.../thumbnail`,
+`.../extract-audio`, `.../convert` (1080×1920 9:16 H.264/AAC Shorts MP4).
+Inputs are a pasted HTTPS file URL or `mediaId` of an owner's video.
+Limits, honestly: 100 MB max input/output, 55 s tool timeout, temp files
+deleted after each job. On Vercel the ffmpeg binary adds ~77 MB to the
+function bundle and Hobby functions have short execution limits, so long
+conversions can time out there; outputs need `BLOB_READ_WRITE_TOKEN`
+(thumbnail returns an inline image without it). Downloaded source media is
+never posted as-is — AI transformation and copyright/fact-check gates still
+apply before any upload.
+
 ## Cron
 
 `vercel.json` calls `/api/cron/auto-check` daily at 13:00 UTC on this backend
