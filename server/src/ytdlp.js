@@ -1,12 +1,15 @@
 // Backend yt-dlp tool: the system itself lists every video on an account
 // link (flat playlist, no download) and downloads a source video file for
-// the management pipeline. Binary resolves lazily (env override,
-// youtube-dl-exec package, system PATH) so the app boots without it.
+// the management pipeline. Binary resolves lazily: YTDLP_PATH env, then the
+// standalone Linux binary fetched at install time into server/bin/yt-dlp
+// (scripts/fetch-ytdlp.mjs; no Python needed on Vercel), then the
+// youtube-dl-exec package, then system PATH. App boots without it.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const YTDLP_MAX_ITEMS = 1000;
 export const YTDLP_LIST_TIMEOUT_MS = 120_000;
@@ -17,17 +20,30 @@ const fail = (message, status = 400, code) =>
   Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 const clean = value => String(value || '').trim();
 
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+// Standalone binary locations: relative to this module (server/bin) and to
+// the function root (Vercel includeFiles preserves server/bin/**).
+export const bundledYtdlpCandidates = () => [
+  path.join(moduleDir, '..', 'bin', 'yt-dlp'),
+  path.join(process.cwd(), 'server', 'bin', 'yt-dlp')
+];
+const usable = bin => {
+  try { fs.accessSync(bin, fs.constants.X_OK); return true; } catch { return false; }
+};
+
 let cachedPath = null;
 export async function ytdlpPath(env = process.env) {
   if (cachedPath) return cachedPath;
   let bin = env.YTDLP_PATH || '';
+  if (bin && !usable(bin)) bin = '';
+  if (!bin) bin = bundledYtdlpCandidates().find(usable) || '';
   if (!bin) {
     try {
       const mod = await import('youtube-dl-exec');
       bin = mod.constants?.YOUTUBE_DL_PATH || mod.default?.constants?.YOUTUBE_DL_PATH || '';
     } catch { bin = ''; }
+    if (bin && !fs.existsSync(bin)) bin = '';
   }
-  if (bin && !fs.existsSync(bin)) bin = '';
   if (!bin) bin = 'yt-dlp'; // system PATH fallback, verified by status
   cachedPath = bin;
   return bin;

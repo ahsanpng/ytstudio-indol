@@ -7,7 +7,8 @@ import test from 'node:test';
 import { createApp } from '../src/app.js';
 import { MemoryStore } from '../src/store.js';
 import {
-  downloadWithYtdlp, listAccountVideos, parseFlatPlaylist, resetYtdlpPath, ytdlpStatus
+  bundledYtdlpCandidates, downloadWithYtdlp, listAccountVideos,
+  parseFlatPlaylist, resetYtdlpPath, ytdlpStatus
 } from '../src/ytdlp.js';
 
 const entry = (id, title, views, ts) => JSON.stringify({
@@ -187,6 +188,14 @@ test('management download uses yt-dlp to Cloudinary, never posts source as-is', 
     assert.match(downloaded.download.url, /res\.cloudinary\.com/);
     assert.match(downloaded.download.note, /reference only/);
   }, { env, fetchImpl, ytdlpRunner: runner });
+});
+
+test('bundled standalone binary resolves under server/bin', () => {
+  const candidates = bundledYtdlpCandidates();
+  assert.ok(candidates.length >= 1);
+  for (const candidate of candidates) {
+    assert.match(candidate.replaceAll('\\', '/'), /server\/bin\/yt-dlp$/);
+  }
 });
 
 test('ytdlpStatus reports unavailable honestly', async () => {

@@ -1,1 +1,29 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json","buildCommand":null,"crons":[{"path":"/api/cron/auto-check","schedule":"0 13 * * *"}],"framework":null,"installCommand":"npm install","outputDirectory":null,"rewrites":[{"destination":"/api/index.js","source":"/api/(.*)"},{"destination":"/api/index.js","source":"/"}]}
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": null,
+  "crons": [
+    {
+      "path": "/api/cron/auto-check",
+      "schedule": "0 13 * * *"
+    }
+  ],
+  "framework": null,
+  "installCommand": "npm install",
+  "outputDirectory": null,
+  "rewrites": [
+    {
+      "destination": "/api/index.js",
+      "source": "/api/(.*)"
+    },
+    {
+      "destination": "/api/index.js",
+      "source": "/"
+    }
+  ],
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "server/bin/**",
+      "maxDuration": 300
+    }
+  }
+}

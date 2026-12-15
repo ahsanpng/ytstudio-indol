@@ -13,3 +13,7 @@ coverage/
 *.mov
 *.mkv
 *.webm
+
+# Standalone yt-dlp binary fetched at install time
+server/bin/
+!server/bin/.gitkeep

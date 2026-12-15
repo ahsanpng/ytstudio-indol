@@ -192,9 +192,15 @@ apply before any upload.
 
 ## yt-dlp account extraction
 
-The system itself extracts an account's videos (`server/src/ytdlp.js`, binary
-from the `youtube-dl-exec` package, ~3 MB; override with `YTDLP_PATH`,
-disable with `YTDLP_ENABLED=false`). Pasting a TikTok/Instagram/Facebook
+The system itself extracts an account's videos (`server/src/ytdlp.js`;
+override with `YTDLP_PATH`, disable with `YTDLP_ENABLED=false`). The binary
+is the standalone yt-dlp Linux build (no Python needed): `postinstall`
+runs `scripts/fetch-ytdlp.mjs`, which downloads `yt-dlp_linux` from GitHub
+releases into `server/bin/yt-dlp` (gitignored, ~41 MB), and `vercel.json`
+includes `server/bin/**` in the `api/index.js` function bundle. Resolution
+order: `YTDLP_PATH` → `server/bin/yt-dlp` → `youtube-dl-exec` package →
+system PATH. If the build-time download fails it logs an error and the app
+still boots with `system.ytdlp.available=false`. Pasting a TikTok/Instagram/Facebook
 profile link (or a YouTube channel/@handle without an API key) runs
 `yt-dlp --flat-playlist --dump-json` bounded to 1000 items and a 120 s
 timeout, saving id/title/caption/views/duration/date/thumbnail for every
@@ -204,9 +210,9 @@ existing public-page/official-API routes with short copy only. The
 management download stage uses yt-dlp to download a source video (≤1080p,
 100 MB cap, 180 s timeout) into Cloudinary for reference/processing; it is
 never posted as-is. `GET /api/health` reports `system.ytdlp
-{available, version}`. Note: the packaged yt-dlp is a Python zipapp, so the
-deployment needs `python3` on PATH (or set `YTDLP_PATH` to a standalone
-binary); Vercel function time limits can cut long listings/downloads.
+{available, version}` (verified by running the binary `--version`).
+Vercel function time limits can cut long listings/downloads
+(`maxDuration` is set to 300 s in `vercel.json`).
 
 ## Cron
 
