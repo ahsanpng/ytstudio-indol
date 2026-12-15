@@ -153,8 +153,8 @@ test('RSS limited load, handle without key is honest 423, unsupported and TikTok
       .then(r => r.json());
     assert.equal(tiktok.ok, true);
     assert.equal(tiktok.total, 0); // no fake posts
-    assert.match(tiktok.note, /no TikTok token needed/i);
-    assert.match(tiktok.note, /Research API/);
+    assert.equal(tiktok.note, 'Account saved.');
+    assert.doesNotMatch(tiktok.note, /Research API|token/i);
     assert.equal(tiktok.needsVideoLinks, true);
     assert.equal(tiktok.limited, true);
   }, { env: {}, fetchImpl });
@@ -495,5 +495,63 @@ test('public TikTok account: save without token, bulk video links via oEmbed, de
       assert.equal(res.total, 3, sort);
     }
     assert.equal((await json(base, `/api/source-posts?sort=bogus`, auth)).status, 400);
+  }, { env: {}, fetchImpl });
+});
+
+
+test('TikTok public profile auto-loads videos; blocked fetch falls back short', async () => {
+  const profileHtml = `<html><head></head><body>
+    <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">${JSON.stringify({
+      __DEFAULT_SCOPE__: { 'webapp.user-detail': { itemList: [
+        { id: '7300000000000000001', desc: 'Why the ocean is salty', createTime: 1700000000,
+          author: { uniqueId: 'creator' }, stats: { playCount: 900, diggCount: 40, commentCount: 3, shareCount: 2 },
+          video: { cover: 'https://example.com/tt1.jpg', duration: 27 } },
+        { id: '7300000000000000002', desc: 'Oldest desert fact', createTime: 1600000000,
+          author: { uniqueId: 'creator' }, stats: { playCount: 100 },
+          video: { cover: 'https://example.com/tt2.jpg', duration: 24 } }
+      ] } }
+    })}</script></body></html>`;
+  let blocked = false;
+  const fetchImpl = async url => {
+    const text = String(url);
+    if (text === 'https://www.tiktok.com/@creator') {
+      return blocked
+        ? new Response('blocked', { status: 403 })
+        : new Response(profileHtml, { status: 200, headers: { 'Content-Type': 'text/html' } });
+    }
+    if (text === 'https://www.tiktok.com/@other') return new Response('blocked', { status: 403 });
+    throw new Error(`Unexpected fetch ${text}`);
+  };
+  await withServer(async (base, auth) => {
+    const loaded = await json(base, '/api/channels/load', auth, 'POST', {
+      url: 'https://www.tiktok.com/@creator'
+    }).then(r => r.json());
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.total, 2);
+    assert.equal(loaded.added, 2);
+    assert.equal(loaded.needsVideoLinks, false);
+    assert.equal(loaded.note, 'Loaded 2 videos.');
+    const titles = loaded.posts.map(post => post.title).sort();
+    assert.deepEqual(titles, ['Oldest desert fact', 'Why the ocean is salty']);
+    assert.equal(loaded.posts[0].processingState, 'loaded');
+    const views = await json(base, `/api/source-posts?sourceId=${loaded.source.id}&sort=views`, auth)
+      .then(r => r.json());
+    assert.equal(views.posts[0].metrics.views, 900);
+
+    // Re-load dedupes; blocked profile falls back silently with short copy.
+    blocked = true;
+    const again = await json(base, '/api/channels/load', auth, 'POST', {
+      url: 'https://www.tiktok.com/@creator'
+    }).then(r => r.json());
+    assert.equal(again.total, 2);
+    assert.equal(again.added, 0);
+    const other = await json(base, '/api/channels/load', auth, 'POST', {
+      url: 'https://www.tiktok.com/@other'
+    }).then(r => r.json());
+    assert.equal(other.ok, true);
+    assert.equal(other.total, 0); // no fake videos
+    assert.equal(other.needsVideoLinks, true);
+    assert.equal(other.note, 'Account saved.');
+    assert.doesNotMatch(other.note, /Research API|token/i);
   }, { env: {}, fetchImpl });
 });

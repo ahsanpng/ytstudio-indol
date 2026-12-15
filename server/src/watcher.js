@@ -287,30 +287,114 @@ async function fetchYouTubePosts(source, env, fetchImpl) {
 }
 
 
-// Public third-party accounts never need a token to be saved/watched. Tokens
-// are optional and only list videos for your own/authorized account.
-export function publicAccountNote(platform) {
-  if (platform === 'tiktok') {
-    return 'Account saved — no TikTok token needed. TikTok does not allow listing another person\'s videos through its official API without Research API approval, so videos cannot auto-load from the profile link alone. Working path: paste that account\'s video links below (one or many) and they load into the grid here.';
-  }
-  const name = platform === 'instagram' ? 'Instagram' : 'Facebook';
-  return `Account saved — no token needed. ${name} does not allow listing another person\'s posts through its official API without their authorization, so posts cannot auto-load from the profile link alone. Working path: paste post links below (one or many) and they load into the grid here.`;
+// Short copy only: account saved, videos load when available.
+export function publicAccountNote() {
+  return 'Account saved.';
 }
 export function sourceCheckBlocker(source, env = {}) {
-  if (source.platform === 'tiktok' && !env.TIKTOK_ACCESS_TOKEN) return publicAccountNote('tiktok');
+  if (source.platform === 'tiktok' && !env.TIKTOK_ACCESS_TOKEN) return publicAccountNote();
   if ((source.platform === 'instagram' || source.platform === 'facebook') &&
-      (!env.META_ACCESS_TOKEN || !source.accountId)) return publicAccountNote(source.platform);
+      (!env.META_ACCESS_TOKEN || !source.accountId)) return publicAccountNote();
   return '';
 }
 
-async function fetchMetaPosts(source, env, fetchImpl) {
-  if (!env.META_ACCESS_TOKEN) {
-    throw new Error(publicAccountNote(source.platform));
+// Best-effort public profile load (no token): fetch the public profile page
+// and parse embedded JSON / post links. Any block or empty page returns []
+// so callers fall back silently to the paste-video-links box.
+const PUBLIC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+async function fetchPublicPage(fetchImpl, url) {
+  try {
+    const response = await fetchImpl(url, {
+      headers: { 'User-Agent': PUBLIC_UA, Accept: 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.9' },
+      redirect: 'follow'
+    });
+    if (!response.ok) return '';
+    return await response.text();
+  } catch { return ''; }
+}
+function embeddedJsonBlocks(html) {
+  const blocks = [];
+  for (const match of String(html).matchAll(/<script[^>]+id="(?:__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE|__NEXT_DATA__)"[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const data = safeJson(match[1].trim());
+    if (data) blocks.push(data);
   }
-  if (!source.accountId) {
-    throw new Error(source.platform === 'instagram'
-      ? 'Add the Instagram professional account ID connected to your Meta app. Handles alone cannot be checked through the Graph API.'
-      : 'Add the Facebook Page ID you manage. Handles alone cannot be checked through the Graph API.');
+  return blocks;
+}
+function collectTikTokItems(node, found, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 14) return;
+  if (Array.isArray(node)) { for (const item of node) collectTikTokItems(item, found, depth + 1); return; }
+  const id = clean(node.id);
+  const looksLikeVideo = /^\d{6,}$/.test(id) &&
+    (node.desc !== undefined || node.createTime !== undefined || node.stats || node.video);
+  if (looksLikeVideo && !found.has(id)) found.set(id, node);
+  for (const value of Object.values(node)) collectTikTokItems(value, found, depth + 1);
+}
+export function parseTikTokProfileHtml(html, source) {
+  const handle = clean(source.handle || source.profileUrl?.match(/@([\w.-]+)/)?.[1]).replace(/^@/, '');
+  const found = new Map();
+  for (const block of embeddedJsonBlocks(html)) collectTikTokItems(block, found);
+  for (const match of String(html).matchAll(/\/@([\w.-]+)\/video\/(\d{6,})/g)) {
+    if (!found.has(match[2])) found.set(match[2], { id: match[2], author: { uniqueId: match[1] } });
+  }
+  return [...found.values()].map(item => {
+    const author = clean(item.author?.uniqueId || item.author || handle);
+    const stats = item.stats || item.statsV2 || {};
+    return normalizePost({
+      platform: 'tiktok', externalId: clean(item.id),
+      url: `https://www.tiktok.com/@${author || handle}/video/${item.id}`,
+      title: clampWords(item.desc, 18) || `TikTok video ${item.id}`,
+      caption: item.desc || '', description: item.desc || '',
+      author,
+      publishedAt: item.createTime ? new Date(Number(item.createTime) * 1000).toISOString() : null,
+      thumbnailUrl: item.video?.cover || item.video?.dynamicCover || item.video?.originCover || '',
+      metrics: {
+        views: Number(stats.playCount || 0), likes: Number(stats.diggCount || 0),
+        comments: Number(stats.commentCount || 0), shares: Number(stats.shareCount || 0),
+        durationSeconds: Number(item.video?.duration || 0)
+      },
+      raw: { route: 'tiktok_public_profile' }
+    }, source);
+  }).filter(post => post.externalId);
+}
+export async function fetchPublicPosts(source, fetchImpl = fetch) {
+  const handle = clean(source.handle || source.profileUrl?.match(/@([\w.-]+)/)?.[1] ||
+    source.profileUrl?.match(/\/(?:instagram|facebook)\.com\/([\w.-]+)/)?.[1]).replace(/^@/, '');
+  if (source.platform === 'tiktok') {
+    if (!handle) return [];
+    const html = await fetchPublicPage(fetchImpl, `https://www.tiktok.com/@${encodeURIComponent(handle)}`);
+    return html ? parseTikTokProfileHtml(html, source) : [];
+  }
+  if (source.platform === 'instagram' || source.platform === 'facebook') {
+    const profileUrl = source.profileUrl || (handle
+      ? `https://www.${source.platform}.com/${handle}` : '');
+    if (!profileUrl) return [];
+    const html = await fetchPublicPage(fetchImpl, profileUrl);
+    if (!html) return [];
+    const seen = new Set(); const posts = [];
+    const pattern = source.platform === 'instagram'
+      ? /\/(p|reel|tv)\/([\w-]{5,})/g
+      : /\/(?:videos|reel)\/(\d{6,})/g;
+    for (const match of html.matchAll(pattern)) {
+      const externalId = source.platform === 'instagram' ? match[2] : match[1];
+      if (seen.has(externalId)) continue;
+      seen.add(externalId);
+      posts.push(normalizePost({
+        platform: source.platform, externalId,
+        url: source.platform === 'instagram'
+          ? `https://www.instagram.com/${match[1]}/${externalId}/`
+          : `https://www.facebook.com/${handle ? `${handle}/` : ''}videos/${externalId}`,
+        title: `${source.platform === 'instagram' ? 'Instagram' : 'Facebook'} post ${externalId}`,
+        author: handle, raw: { route: `${source.platform}_public_profile` }
+      }, source));
+    }
+    return posts;
+  }
+  return [];
+}
+
+async function fetchMetaPosts(source, env, fetchImpl) {
+  if (!env.META_ACCESS_TOKEN || !source.accountId) {
+    return fetchPublicPosts(source, fetchImpl);
   }
   const version = env.META_GRAPH_VERSION || 'v21.0';
   const isInstagram = source.platform === 'instagram';
@@ -346,7 +430,7 @@ async function fetchMetaPosts(source, env, fetchImpl) {
 
 async function fetchTikTokPosts(source, env, fetchImpl) {
   if (!env.TIKTOK_ACCESS_TOKEN) {
-    throw new Error(publicAccountNote('tiktok'));
+    return fetchPublicPosts(source, fetchImpl);
   }
   const url = new URL('https://open.tiktokapis.com/v2/video/list/');
   url.searchParams.set('fields', 'id,title,video_description,duration,cover_image_url,share_url,create_time,view_count,like_count,comment_count,share_count');
@@ -410,10 +494,10 @@ export async function fetchManualPost(urlValue, env = {}, fetchImpl = fetch, sou
   try {
     embed = await oEmbedFor(parsed, env, fetchImpl);
   } catch (error) {
-    warning = `Metadata lookup failed (${error.message}). Saved from the URL; edit details before approval.`;
+    warning = 'Saved from the link.';
   }
   if (!embed && ['facebook', 'instagram'].includes(parsed.platform)) {
-    warning = 'Meta oEmbed needs META_APP_ID and META_APP_SECRET. Saved from the URL; edit details before approval.';
+    warning = 'Saved from the link.';
   }
   const post = normalizePost({
     platform: parsed.platform,
@@ -578,9 +662,17 @@ export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pa
   }
   const blocker = sourceCheckBlocker(source, env);
   if (blocker) {
+    const posts = (await fetchPublicPosts(source, fetchImpl).catch(() => []))
+      .filter(post => postMatchesFilters(post, source)).slice(0, capped);
+    if (posts.length) {
+      return {
+        posts, nextPageToken: '', hasMore: false, limited: false, needsVideoLinks: false,
+        loadRoute: `${source.platform}_public_profile`, note: `Loaded ${posts.length} videos.`
+      };
+    }
     return {
       posts: [], nextPageToken: '', hasMore: false, limited: true, needsVideoLinks: true,
-      loadRoute: `${source.platform}_public_account`, note: blocker
+      loadRoute: `${source.platform}_public_account`, note: 'Account saved.'
     };
   }
   try {
@@ -593,11 +685,11 @@ export async function loadChannelPosts(source, env = {}, fetchImpl = fetch, { pa
       note: `Loaded ${Math.min(posts.length, capped)} posts via the official ${source.platform} API for the authorized account.`
     };
   } catch (error) {
-    // No fake posts: the source is saved and the limitation is stated.
+    // No fake posts: account saved, paste-links box is the fallback.
     return {
       posts: [], nextPageToken: '', hasMore: false, limited: true, needsVideoLinks: true,
       loadRoute: `${source.platform}_official_api`,
-      note: `${publicAccountNote(source.platform)} (Official API said: ${error.message})`
+      note: 'Account saved.'
     };
   }
 }

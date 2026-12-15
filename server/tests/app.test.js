@@ -433,13 +433,13 @@ test('watcher account checks use RSS and clear platform authorization errors', a
     const igCheck = await fetch(`${base}/api/sources/${instagram.id}/check`, { method: 'POST' }).then(r => r.json());
     assert.equal(igCheck.ok, true); // public account: saved, no token demanded
     assert.equal(igCheck.needsVideoLinks, true);
-    assert.match(igCheck.note, /no token needed/i);
+    assert.equal(igCheck.note, 'Account saved.');
     const tiktok = await makeSource({ platform: 'tiktok', handle: 'creator' });
     const ttCheck = await fetch(`${base}/api/sources/${tiktok.id}/check`, { method: 'POST' }).then(r => r.json());
     assert.equal(ttCheck.ok, true);
     assert.equal(ttCheck.needsVideoLinks, true);
-    assert.match(ttCheck.note, /Research API/);
-    assert.doesNotMatch(ttCheck.note, /need TIKTOK_ACCESS_TOKEN/);
+    assert.equal(ttCheck.note, 'Account saved.');
+    assert.doesNotMatch(ttCheck.note, /Research API|token/i);
   }, { fetchImpl });
 });
 

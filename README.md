@@ -110,9 +110,10 @@ Paste a channel link; the backend loads that account's videos inside the app.
   uploads load via playlistItems pagination (up to 200 per request,
   `nextPageToken` stored on the source); without one, channel RSS loads the
   latest ~15 and the response `note` labels it limited. TikTok/Instagram/
-  Facebook listing needs the official API for an authorized account; otherwise
-  the source is saved with an honest `note` and no fake posts (a pasted post
-  link loads that single post). Source accounts dedupe per owner + platform +
+  Facebook public profile links load best-effort from the public profile
+  page; if nothing loads, the account is saved (`note: "Account saved."`,
+  `needsVideoLinks: true`) with no fake posts, and pasted video/post links
+  load into the grid. Source accounts dedupe per owner + platform +
   external ID/handle/URL; posts dedupe by platform + external ID, refreshing
   title/thumbnail/views without resetting processing markers.
   → `{ok, source, posts, count, total, added, duplicates, hasMore, note}`

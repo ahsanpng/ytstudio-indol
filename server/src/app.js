@@ -16,7 +16,7 @@ import {
 } from './youtube.js';
 import {
   WATCHER_SECRET_KEYS, dueSources, fetchManualPost, fetchSourcePosts, generateAiPackage,
-  loadChannelPosts, sourceCheckBlocker, publicAccountNote, nextSourceCheck, normalizePost, parseChannelUrl, pollRender,
+  loadChannelPosts, sourceCheckBlocker, nextSourceCheck, normalizePost, parseChannelUrl, pollRender,
   postDedupeKey, productionPackage, requestRender, resolveYouTubeChannelId,
   resolveYouTubeVideoChannel, validateSource, watcherStats
 } from './watcher.js';
@@ -1374,12 +1374,11 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const { resolved } = await resolveEnv(req.user.id);
     const blocker = sourceCheckBlocker(source, resolved);
     if (blocker && !source.fullAuto) {
-      // Someone else's public account: saved and watchable, no token demanded.
-      Object.assign(source, { loadNote: blocker, lastError: '', lastCheckedAt: now(),
-        nextCheckAt: nextSourceCheck(source, false), updatedAt: now() });
-      await req.store.saveSource(source);
-      return { source, fetched: 0, newPosts: 0, duplicates: 0, jobs: 0,
-        limited: true, needsVideoLinks: true, note: blocker, message: blocker };
+      // Public account: best-effort auto-load, silent paste-links fallback.
+      const { result, ingest } = await loadIntoSource(req, source, { limit: 50 });
+      return { source, fetched: result.posts.length, newPosts: ingest.saved.length,
+        duplicates: ingest.duplicates, jobs: 0, limited: Boolean(result.limited),
+        needsVideoLinks: Boolean(result.needsVideoLinks), note: result.note, message: result.note };
     }
     try {
       if (source.fullAuto) {
@@ -1776,7 +1775,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       added = ingest.saved.length;
       duplicates = ingest.duplicates;
       if (source.fullAuto) await queueLoadedPosts(req, source);
-      note = `Loaded this ${parsed.platform} post into the grid. ${publicAccountNote(parsed.platform)}${fetched.warning ? ` ${fetched.warning}` : ''}`;
+      note = 'Loaded this post.';
       limited = parsed.platform !== 'youtube';
       needsVideoLinks = limited;
       Object.assign(source, { loadNote: note, loadRoute: 'manual_post', hasMore: false, lastLoadedAt: now(), updatedAt: now() });
