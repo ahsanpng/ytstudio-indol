@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { CATEGORIES, FORMATS, PIPELINE_STAGES, VIDEO_STATUSES } from './utils.js';
+import { MANAGEMENT_STAGES } from './management.js';
 
 const scoresSchema = new mongoose.Schema({
   curiosity: Number, clarity: Number, visualPotential: Number, factRisk: Number, overall: Number
@@ -59,6 +60,7 @@ const settingsSchema = new mongoose.Schema({
   dailyTime: String, timezone: String, category: String, language: String,
   defaultPrivacy: String, madeForKids: Boolean, syntheticMedia: Boolean,
   approvalRequired: Boolean, automationPaused: Boolean,
+  managementPaused: { type: Boolean, default: false }, managementMaxPerRun: { type: Number, default: 0 },
   channelName: String, channelHandle: String, channelUrl: String, channelId: String,
   connectionStatus: { type: String, enum: ['not_connected', 'login_done', 'verified'] },
   channelConfirmed: { type: Boolean, default: false },
@@ -97,6 +99,7 @@ const sourceAccountSchema = new mongoose.Schema({
   maxPostsPerCheck: { type: Number, default: 10 },
   includeKeywords: [String], excludeKeywords: [String],
   fullAuto: { type: Boolean, default: false },
+  managementEnabled: { type: Boolean, default: false },
   nextPageToken: String, uploadsPlaylistId: String, loadRoute: String,
   loadNote: String, hasMore: { type: Boolean, default: false }, lastLoadedAt: Date,
   lastCheckedAt: Date, nextCheckAt: Date, lastError: String, failureCount: { type: Number, default: 0 }
@@ -121,6 +124,19 @@ const aiJobSchema = new mongoose.Schema({
   copyrightReport: mongoose.Schema.Types.Mixed, copyrightHistory: [mongoose.Schema.Types.Mixed],
   copyrightAssets: mongoose.Schema.Types.Mixed, copyrightOverride: mongoose.Schema.Types.Mixed
 }, { timestamps: true, strict: false });
+const managementItemSchema = new mongoose.Schema({
+  _id: { type: String, required: true }, ownerId: { type: String, index: true },
+  sourceId: String, sourcePostId: { type: String, required: true }, platform: String,
+  stage: { type: String, enum: MANAGEMENT_STAGES, default: 'loaded' },
+  reason: { type: String, default: '' }, resumeStage: { type: String, default: '' },
+  retryCount: { type: Number, default: 0 }, nextRetryAt: Date,
+  history: [mongoose.Schema.Types.Mixed],
+  sourceSeo: mongoose.Schema.Types.Mixed, generatedSeo: mongoose.Schema.Types.Mixed,
+  download: mongoose.Schema.Types.Mixed,
+  aiJobId: String, videoId: String,
+  copyright: mongoose.Schema.Types.Mixed,
+  scheduledAt: Date, youtubeUrl: String
+}, { timestamps: true });
 const userSchema = new mongoose.Schema({
   _id: { type: String, required: true },
   name: String, email: { type: String, required: true, unique: true, lowercase: true },
@@ -134,6 +150,9 @@ const sessionSchema = new mongoose.Schema({
 pipelineSchema.index({ ownerId: 1, dayNumber: 1 }, { unique: true });
 sourcePostSchema.index({ ownerId: 1, dedupeKey: 1 }, { unique: true });
 aiJobSchema.index({ ownerId: 1, sourcePostId: 1 });
+// One management item per source post per owner: sync can never duplicate.
+managementItemSchema.index({ ownerId: 1, sourcePostId: 1 }, { unique: true });
+managementItemSchema.index({ ownerId: 1, stage: 1 });
 // Expired sessions delete themselves instead of accumulating forever.
 sessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
@@ -148,3 +167,4 @@ export const Event = mongoose.models.Event || mongoose.model('Event', eventSchem
 export const SourceAccount = mongoose.models.SourceAccount || mongoose.model('SourceAccount', sourceAccountSchema);
 export const SourcePost = mongoose.models.SourcePost || mongoose.model('SourcePost', sourcePostSchema);
 export const AiJob = mongoose.models.AiJob || mongoose.model('AiJob', aiJobSchema);
+export const ManagementItem = mongoose.models.ManagementItem || mongoose.model('ManagementItem', managementItemSchema);

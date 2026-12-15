@@ -4,9 +4,9 @@ import cors from 'cors';
 import express from 'express';
 import { MemoryStore } from './store.js';
 import {
-  CATEGORIES, CHECKLIST_KEYS, DEFAULT_SETTINGS, FORMATS, PIPELINE_STAGES, PRODUCTION_SPEC,
-  assignSlots, buildCalendar, buildInsights, buildYouTubeMetadata, bulkStats, checklistProgress, dryRun,
-  ideaVariations, metadataPack, metadataQuality, nextBestAction, nextDailySlot, parseCsv,
+  CATEGORIES, CHECKLIST_KEYS, DEFAULT_SETTINGS, FORMATS, PRODUCTION_SPEC,
+  assignSlots, buildCalendar, buildYouTubeMetadata, bulkStats, checklistProgress,
+  metadataPack, metadataQuality, nextBestAction, nextDailySlot, parseCsv,
   readiness, scoreIdea, scriptMetrics, validateVideo, videoReference, zonedLocalToUtc
 } from './utils.js';
 import {
@@ -24,15 +24,16 @@ import {
   analyzeCopyright, buildAdhocCopyrightInput, copyrightGate, defaultCopyrightAssets,
   normalizeCopyrightReport, runExternalCopyrightCheck
 } from './copyright.js';
-import {
-  TEMPLATE_LABEL, bulkValidate, metadataScore, normalizeBulkRow, scriptCheck, titleVariations
-} from './tools.js';
+import { bulkValidate, metadataScore, normalizeBulkRow } from './tools.js';
 import { buildWorkspaceExport, prepareWorkspaceImport } from './workspace.js';
 import {
   convertShortsMedia, downloadMediaBuffer, extractAudioMedia, mediaId,
   mediaToolsStatus, probeMedia, thumbnailMedia
 } from './media.js';
 import { CLOUDINARY_KEYS, pingCloudinary, storageStatus, storeBuffer } from './storage.js';
+import {
+  MANAGEMENT_STAGES, adaptGeneratedSeo, backoffMs, extractSourceSeo, overviewCounts
+} from './management.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
 const now = () => new Date().toISOString();
@@ -138,8 +139,6 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     dashboard: () => baseStore.dashboard(ownerId),
     saveVideo: video => baseStore.saveVideo(ownerId, video),
     deleteVideo: videoId => baseStore.deleteVideo(ownerId, videoId),
-    savePipeline: item => baseStore.savePipeline(ownerId, item),
-    deletePipeline: itemId => baseStore.deletePipeline(ownerId, itemId),
     saveSettings: settings => baseStore.saveSettings(ownerId, settings),
     addEvent: event => baseStore.addEvent(ownerId, event),
     getYouTubeConnection: () => baseStore.getYouTubeConnection(ownerId),
@@ -156,6 +155,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     deleteSourcePost: postId => baseStore.deleteSourcePost(ownerId, postId),
     saveAiJob: job => baseStore.saveAiJob(ownerId, job),
     deleteAiJob: jobId => baseStore.deleteAiJob(ownerId, jobId),
+    listManagement: () => baseStore.listManagement(ownerId),
+    saveManagement: item => baseStore.saveManagement(ownerId, item),
+    deleteManagement: itemId => baseStore.deleteManagement(ownerId, itemId),
     replaceWorkspace: workspace => baseStore.replaceWorkspace(ownerId, workspace)
   });
 
@@ -300,10 +302,20 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       videos: raw.videos.map(enrichVideo),
       pipeline: raw.pipeline.map(enrichPipeline)
     };
+    const calendar = buildCalendar(data.videos, data.settings.dailyTime, 14, new Date(), data.settings.timezone);
+    const futureDays = calendar.filter(day => day.state !== 'past_empty');
+    const coveredDays = futureDays.filter(day => day.videoId).length;
+    const coverage = {
+      covered: coveredDays, total: futureDays.length,
+      percent: futureDays.length ? Math.round(coveredDays / futureDays.length * 100) : 0
+    };
     return {
       ...data, youtubeConnection: publicConnection(raw.youtubeConnection),
-      readiness: readiness(data), dryRun: dryRun(data),
-      insights: buildInsights(data), bulk: bulkStats(data), calendar: buildCalendar(data.videos, data.settings.dailyTime, 14, new Date(), data.settings.timezone),
+      readiness: readiness(data),
+      // Calendar coverage only (the Calendar page reads insights.coverage);
+      // the old duplicate Analytics/insights payload is gone.
+      insights: { coverage }, coverage,
+      bulk: bulkStats(data), calendar,
       watcher: watcherStats(raw.sources || [], raw.sourcePosts || [], raw.aiJobs || []),
       nextAction: nextBestAction(data), system: await systemStatus(req)
     };
@@ -313,12 +325,6 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const video = data.videos.find(item => item.id === videoId);
     if (!video) throw fail('Video not found.', 404);
     return { data, video };
-  };
-  const findPipeline = async (req, itemId) => {
-    const data = await req.store.dashboard();
-    const item = data.pipeline.find(entry => entry.id === itemId);
-    if (!item) throw fail('Pipeline item not found.', 404);
-    return { data, item };
   };
   const copyrightHash = value => crypto.createHash('sha256')
     .update(JSON.stringify(value)).digest('hex').slice(0, 32);
@@ -497,7 +503,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       : 'Demo mode: MongoDB is not connected yet, so data is temporary and can reset. Connect MongoDB in Setup for permanent storage.';
     if (!req.user) return res.json({ ok: true, message, system: await systemStatus(req) });
     const data = await dashboard(req);
-    res.json({ ok: true, message, system: data.system, readiness: data.readiness, dryRun: data.dryRun });
+    res.json({ ok: true, message, system: data.system, readiness: data.readiness });
   }));
   app.post('/api/auth/signup', route(async (req, res) => {
     const name = String(req.body.name || '').trim();
@@ -735,37 +741,17 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   }));
   app.get('/api/system', route(async (req, res) => res.json({ ok: true, system: await systemStatus(req) })));
   app.get('/api/dashboard', route(async (req, res) => res.json({ ok: true, ...(await dashboard(req)) })));
-  app.get('/api/insights', route(async (req, res) => {
-    const data = await dashboard(req);
-    res.json({ ok: true, insights: data.insights, readiness: data.readiness });
-  }));
   app.get('/api/calendar', route(async (req, res) => {
     const data = await dashboard(req);
-    res.json({ ok: true, calendar: data.calendar, coverage: data.insights.coverage });
-  }));
-
-  app.post('/api/ideas/variations', route(async (req, res) => {
-    const category = CATEGORIES.includes(req.body.category) ? req.body.category : 'Science';
-    const format = FORMATS.includes(req.body.format) ? req.body.format : 'Why?';
-    res.json({ ok: true, variations: ideaVariations(req.body.topic, category, format), label: TEMPLATE_LABEL });
-  }));
-  app.post('/api/ideas/score', route(async (req, res) => {
-    res.json({ ok: true, scores: scoreIdea(req.body), scriptMetrics: scriptMetrics(req.body.script, req.body.hook) });
+    res.json({ ok: true, calendar: data.calendar, coverage: data.coverage });
   }));
 
   // --- Creator tools (logic server-side; frontend is interface-only) ---
   app.post('/api/tools/metadata-score', route(async (req, res) => {
     res.json({ ok: true, ...metadataScore(req.body || {}) });
   }));
-  app.post('/api/tools/script-check', route(async (req, res) => {
-    const data = await req.store.dashboard();
-    res.json({ ok: true, ...scriptCheck(req.body || {}, data.settings) });
-  }));
   app.post('/api/tools/bulk-validate', route(async (req, res) => {
     res.json({ ok: true, ...bulkValidate(req.body || {}) });
-  }));
-  app.post('/api/tools/variations', route(async (req, res) => {
-    res.json({ ok: true, ...titleVariations(req.body || {}) });
   }));
 
   app.post('/api/videos', route(async (req, res) => {
@@ -1066,91 +1052,6 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     res.json({ ok: true, video: enrichVideo(video) });
   }));
 
-  app.post('/api/pipeline', route(async (req, res) => {
-    const data = await req.store.dashboard();
-    const title = String(req.body.title || '').trim();
-    if (!title) throw new Error('Idea title is required.');
-    const item = {
-      id: id('pipeline'), dayNumber: Math.max(0, ...data.pipeline.map(entry => entry.dayNumber)) + 1,
-      title, hook: String(req.body.hook || ''), script: String(req.body.script || ''),
-      category: CATEGORIES.includes(req.body.category) ? req.body.category : 'Science',
-      format: FORMATS.includes(req.body.format) ? req.body.format : 'Why?',
-      visualNotes: String(req.body.visualNotes || '10-12 different scenes. No repeated visual.'),
-      thumbnailText: String(req.body.thumbnailText || ''), targetSeconds: Number(req.body.targetSeconds || 26),
-      source1: String(req.body.source1 || ''), source2: String(req.body.source2 || ''),
-      stage: PIPELINE_STAGES.includes(req.body.stage) ? req.body.stage : 'idea',
-      notes: String(req.body.notes || ''), videoId: null, updatedAt: now(),
-      origin: ['starter','user','watched_account','ai','template'].includes(req.body.origin) ? req.body.origin : 'user', hidden: Boolean(req.body.hidden),
-      checklist: cleanChecklist(req.body.checklist)
-    };
-    item.factCheckStatus = factStatus(item.source1, item.source2, req.body.factCheckStatus);
-    item.scores = scoreIdea(item);
-    await req.store.savePipeline(item);
-    res.status(201).json({ ok: true, item: enrichPipeline(item) });
-  }));
-  app.put('/api/pipeline/:id', route(async (req, res) => {
-    const { item } = await findPipeline(req, req.params.id);
-    const allowed = ['title', 'hook', 'script', 'category', 'format', 'visualNotes', 'thumbnailText', 'targetSeconds', 'source1', 'source2', 'factCheckStatus', 'stage', 'notes', 'checklist', 'hidden'];
-    for (const key of allowed) if (key in req.body) item[key] = req.body[key];
-    if (!PIPELINE_STAGES.includes(item.stage)) throw new Error('Invalid pipeline stage.');
-    if (!CATEGORIES.includes(item.category)) item.category = 'Science';
-    if (!FORMATS.includes(item.format)) item.format = 'Why?';
-    item.checklist = cleanChecklist(req.body.checklist, item.checklist);
-    item.factCheckStatus = factStatus(item.source1, item.source2, item.factCheckStatus);
-    item.scores = scoreIdea(item); item.updatedAt = now();
-    await req.store.savePipeline(item);
-    res.json({ ok: true, item: enrichPipeline(item) });
-  }));
-  app.put('/api/pipeline/:id/production', route(async (req, res) => {
-    const { item } = await findPipeline(req, req.params.id);
-    for (const key of ['hook', 'script', 'visualNotes', 'thumbnailText', 'targetSeconds', 'source1', 'source2', 'factCheckStatus', 'notes']) {
-      if (key in req.body) item[key] = req.body[key];
-    }
-    item.checklist = cleanChecklist(req.body.checklist, item.checklist);
-    // Sources are evidence, not a checkbox shortcut.
-    item.checklist.sources = Boolean(item.source1 && item.source2);
-    item.checklist.script = scriptMetrics(item.script, item.hook).words >= 50;
-    item.factCheckStatus = factStatus(item.source1, item.source2, item.factCheckStatus);
-    item.scores = scoreIdea(item); item.updatedAt = now();
-    await req.store.savePipeline(item);
-    await event(req, item.videoId, 'production_updated', item.title);
-    res.json({ ok: true, item: enrichPipeline(item) });
-  }));
-  app.delete('/api/pipeline/:id', route(async (req, res) => {
-    const { item } = await findPipeline(req, req.params.id);
-    await req.store.deletePipeline(item.id);
-    res.json({ ok: true });
-  }));
-  app.post('/api/pipeline/:id/to-draft', route(async (req, res) => {
-    const { data, item } = await findPipeline(req, req.params.id);
-    if (!item?.title) throw new Error('Add a title before creating a draft.');
-    if (item.videoId) {
-      const existing = data.videos.find(video => video.id === item.videoId);
-      if (existing) return res.json({ ok: true, alreadyExists: true, video: enrichVideo(existing) });
-    }
-    const video = validateVideo({
-      id: id('video'), fileName: '', filePath: '', title: item.title,
-      description: (data.settings.descriptionTemplate || '{hook}').replaceAll('{hook}', item.hook).replaceAll('{title}', item.title),
-      tags: data.settings.defaultTags || ['history facts', 'science facts', 'shorts'], privacy: 'private', publishAt: null,
-      status: 'draft', youtubeId: null, youtubeUrl: null, error: null, views: null,
-      category: item.category, format: item.format, thumbnailText: item.thumbnailText,
-      script: item.script, source1: item.source1, source2: item.source2,
-      factCheckStatus: item.factCheckStatus, scores: item.scores || scoreIdea(item),
-      checklist: cleanChecklist(item.checklist), notes: item.notes,
-      createdAt: now(), approvedAt: null, uploadedAt: null
-    });
-    video.reference = videoReference(video);
-    const duplicate = data.videos.find(entry => entry.reference === video.reference);
-    if (duplicate) return res.json({ ok: true, alreadyExists: true, video: enrichVideo(duplicate) });
-    await req.store.saveVideo(video);
-    Object.assign(item, { videoId: video.id, stage: 'approval', updatedAt: now() });
-    await req.store.savePipeline(item);
-    await event(req, video.id, 'draft_created', video.title);
-    return res.status(201).json({ ok: true, video: enrichVideo(video) });
-  }));
-
-
-
   // --- Source Watcher + AI Video Factory ---
   const findSource = async (req, sourceId) => {
     const data = await req.store.dashboard();
@@ -1404,6 +1305,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       }
       const posts = await fetchSourcePosts(source, resolved, fetchImpl);
       const result = await ingestPosts(req, source, posts);
+      if (source.managementEnabled || source.fullAuto) await syncManagementItems(req);
       source.lastCheckedAt = now();
       source.failureCount = 0;
       source.lastError = '';
@@ -1501,6 +1403,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     });
     await req.store.saveSource(source);
     if (source.fullAuto) await queueLoadedPosts(req, source);
+    if (source.managementEnabled || source.fullAuto) await syncManagementItems(req);
     await event(req, null, 'channel_loaded',
       `${source.platform} ${source.handle || source.accountId}: ${ingest.saved.length} new, ${ingest.duplicates} already loaded.`);
     return { result, ingest };
@@ -1682,6 +1585,545 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     return { advanced };
   };
 
+
+  // --- Management System: self-managing pipeline ---
+  // Every post from a managementEnabled (or fullAuto) account enters
+  // oldest-first: source file stored for reference when a direct file URL
+  // exists, SEO extracted, AI recreates an original package (never reusing
+  // source media/wording), render worker renders, copyright + fact gates
+  // run, then the video is scheduled at the user's cadence and uploaded by
+  // auto-check at its slot. Waiting states name the missing setup; held
+  // states name the gate; transient failures back off and resume.
+  const managementEligibleSource = source =>
+    Boolean(source && source.enabled !== false && (source.managementEnabled || source.fullAuto));
+  const managementSortTime = item =>
+    new Date(item.sourceSeo?.publishedAt || item.createdAt || 0).getTime() || 0;
+  const oldestManagementFirst = items => [...items].sort((a, b) =>
+    managementSortTime(a) - managementSortTime(b) ||
+    String(a.createdAt || '').localeCompare(String(b.createdAt || '')) ||
+    String(a.id).localeCompare(String(b.id)));
+  const setManagementStage = async (req, item, stage, detail = '', waiting = false) => {
+    item.stage = stage;
+    item.reason = waiting || ['held', 'failed', 'needs_check'].includes(stage) ? detail : '';
+    item.history = item.history || [];
+    const last = item.history[item.history.length - 1];
+    if (!last || last.stage !== stage || last.detail !== detail) {
+      item.history = [...item.history, { stage, detail, at: now() }].slice(-100);
+    }
+    item.updatedAt = now();
+    await req.store.saveManagement(item);
+    return item;
+  };
+  const syncManagementItems = async (req, { sourceId = '' } = {}) => {
+    const data = await req.store.dashboard();
+    const existing = await req.store.listManagement();
+    const byPostId = new Map(existing.map(item => [item.sourcePostId, item]));
+    let created = 0;
+    for (const source of (data.sources || []).filter(managementEligibleSource)) {
+      if (sourceId && source.id !== sourceId) continue;
+      const posts = oldestFirst((data.sourcePosts || []).filter(post => post.sourceId === source.id));
+      for (const post of posts) {
+        if (byPostId.has(post.id)) continue; // Dedupe: one item per source post.
+        const item = {
+          id: id('management'), ownerId: req.user.id,
+          sourceId: source.id, sourcePostId: post.id, platform: post.platform,
+          stage: 'loaded', reason: '', resumeStage: '', retryCount: 0, nextRetryAt: null,
+          history: [{ stage: 'loaded', detail: `Loaded from ${source.platform} ${source.handle || source.accountId || ''}; queued oldest-first.`.trim(), at: now() }],
+          sourceSeo: extractSourceSeo(post),
+          generatedSeo: { title: '', description: '', tags: [], hashtags: [], pinnedComment: '', generatedBy: '' },
+          download: { status: 'pending', url: '', publicId: '', storage: '', size: 0, note: '' },
+          aiJobId: post.aiJobId || null, videoId: null,
+          copyright: { score: null, level: '' },
+          scheduledAt: null, youtubeUrl: '',
+          createdAt: now(), updatedAt: now()
+        };
+        try {
+          await req.store.saveManagement(item);
+        } catch (error) {
+          if (error.code === 11000) continue; // Concurrent sync won the race.
+          throw error;
+        }
+        byPostId.set(post.id, item);
+        created += 1;
+      }
+    }
+    const items = oldestManagementFirst([...byPostId.values()]);
+    return { created, total: items.length, items };
+  };
+  // Reflect the linked video's real status. Uncertain uploads are never
+  // blind-retried and an existing video is never uploaded twice.
+  const syncManagementFromVideo = async (req, item, post, video, { skipFailed = false } = {}) => {
+    if (!video) return false;
+    item.videoId = video.id;
+    if (video.youtubeUrl) item.youtubeUrl = video.youtubeUrl;
+    if (video.status === 'uploaded') {
+      item.resumeStage = ''; item.nextRetryAt = null;
+      item.scheduledAt = video.publishAt || item.scheduledAt || null;
+      await setManagementStage(req, item, 'uploaded', video.youtubeUrl || 'Uploaded to YouTube.');
+      if (post) await setPostState(req, post, 'posted', video.youtubeUrl || 'Uploaded.');
+      return true;
+    }
+    if (['needs_check', 'uploading'].includes(video.status)) {
+      item.resumeStage = 'scheduled';
+      await setManagementStage(req, item, 'needs_check',
+        'Upload result uncertain. Check YouTube Studio; never blind-retry.');
+      if (post) await setPostState(req, post, 'needs_check', item.reason);
+      return true;
+    }
+    if (video.status === 'failed' && !skipFailed) {
+      if (item.stage !== 'failed') {
+        item.retryCount = Number(item.retryCount || 0) + 1;
+        item.nextRetryAt = new Date(Date.now() + backoffMs(item.retryCount)).toISOString();
+      }
+      item.resumeStage = 'copyright_check';
+      await setManagementStage(req, item, 'failed', video.error || 'Upload failed.');
+      if (post) await setPostState(req, post, 'failed', item.reason);
+      return true;
+    }
+    if (['scheduled', 'approved'].includes(video.status) && video.publishAt) {
+      item.scheduledAt = video.publishAt;
+      item.resumeStage = ''; item.nextRetryAt = null;
+      await setManagementStage(req, item, 'scheduled',
+        `Scheduled for ${video.publishAt}. Upload runs at the slot via auto-check.`);
+      if (post) await setPostState(req, post, 'scheduled', item.history[item.history.length - 1]?.detail || '');
+      return true;
+    }
+    return false;
+  };
+  const managementVideoFor = (data, item, job) =>
+    (item.videoId && data.videos.find(video => video.id === item.videoId)) ||
+    (job?.videoId && data.videos.find(video => video.id === job.videoId)) ||
+    data.videos.find(video => video.sourcePostId === item.sourcePostId) || null;
+  // Cheap status sync for scheduled items (no external calls).
+  const syncManagementVideoStates = async (req, items) => {
+    const data = await req.store.dashboard();
+    let synced = 0;
+    for (const item of items.filter(entry => entry.stage === 'scheduled')) {
+      const job = (data.aiJobs || []).find(entry => entry.id === item.aiJobId) || null;
+      const video = managementVideoFor(data, item, job);
+      const post = (data.sourcePosts || []).find(entry => entry.id === item.sourcePostId) || null;
+      if (video && ['uploaded', 'needs_check', 'uploading', 'failed', 'scheduled', 'approved'].includes(video.status)) {
+        if (await syncManagementFromVideo(req, item, post, video)) synced += 1;
+      }
+    }
+    return synced;
+  };
+  const holdManagementItem = async (req, item, post, reason, resumeStage = 'copyright_check') => {
+    item.resumeStage = resumeStage;
+    item.nextRetryAt = null;
+    await setManagementStage(req, item, 'held', reason);
+    if (post) await setPostState(req, post, 'held', reason);
+    return item;
+  };
+  const advanceManagementItem = async (req, itemInput) => {
+    const stored = (await req.store.listManagement()).find(entry => entry.id === itemInput.id);
+    const item = stored || itemInput;
+    let data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const { resolved } = await resolveEnv(req.user.id);
+    const post = (data.sourcePosts || []).find(entry => entry.id === item.sourcePostId) || null;
+    const source = (data.sources || []).find(entry => entry.id === item.sourceId) || null;
+    if (!post) {
+      return holdManagementItem(req, item, null,
+        'Source post no longer exists. Restore it or delete this management item.', item.resumeStage || 'loaded');
+    }
+    if (item.stage === 'held' || item.stage === 'uploaded') return item;
+    const resumingFailed = item.stage === 'failed';
+    if (resumingFailed) item.stage = item.resumeStage || 'loaded';
+    let job = (data.aiJobs || []).find(entry => entry.id === item.aiJobId) ||
+      (data.aiJobs || []).find(entry => entry.sourcePostId === post.id) || null;
+    let video = managementVideoFor(data, item, job);
+    if (video && await syncManagementFromVideo(req, item, post, video, { skipFailed: resumingFailed })) {
+      return item;
+    }
+    // Uncertain upload: never blind-retry. A render needs_check is different:
+    // an explicit retry resumes polling the render worker.
+    if (item.stage === 'needs_check' && item.resumeStage !== 'rendering') return item;
+    let attemptedStage = item.stage || 'loaded';
+    try {
+      // 1) Download the source file for reference when a direct file URL
+      // exists. The recreate step never needs or reuses this file.
+      if (!['stored', 'unavailable'].includes(item.download?.status)) {
+        attemptedStage = 'downloading';
+        const mediaUrl = String(post.mediaUrl || '').trim();
+        const directFile = /^https:\/\//i.test(mediaUrl) && /\.(mp4|mov|webm|mkv)(\?|#|$)/i.test(mediaUrl);
+        if (!directFile) {
+          item.download = {
+            status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
+            note: mediaUrl
+              ? 'Source media URL is not a direct video file, so nothing was downloaded. AI recreate uses the topic and SEO only and never reuses source media.'
+              : 'No direct source file URL was provided by the platform, so nothing was downloaded. AI recreate uses the topic and SEO only and never reuses source media.'
+          };
+          await setManagementStage(req, item, 'downloading', 'Checking for a direct source file to store for reference.');
+          await setManagementStage(req, item, 'downloaded', item.download.note);
+        } else if (!storageStatus(resolved).configured) {
+          item.download = {
+            status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
+            note: 'Storage not connected (Cloudinary or Blob), so the source file was not stored. AI recreate proceeds from topic and SEO only.'
+          };
+          await setManagementStage(req, item, 'downloading', 'Direct source file found, but storage is not connected.');
+          await setManagementStage(req, item, 'downloaded', item.download.note);
+        } else {
+          item.download = { ...(item.download || {}), status: 'downloading', note: '' };
+          await setManagementStage(req, item, 'downloading', 'Downloading the source file to storage for reference only.');
+          const media = await downloadMediaBuffer(mediaUrl, fetchImpl);
+          const storedFile = await storeBuffer(
+            { buffer: media.buffer, fileName: media.fileName, contentType: media.contentType, userId: req.user.id },
+            resolved, fetchImpl);
+          if (!storedFile) {
+            item.download = {
+              status: 'unavailable', url: '', publicId: '', storage: '', size: 0,
+              note: 'Storage not connected (Cloudinary or Blob), so the source file was not stored. AI recreate proceeds from topic and SEO only.'
+            };
+          } else {
+            item.download = {
+              status: 'stored', url: storedFile.url, publicId: storedFile.publicId || '',
+              storage: storedFile.storage, size: media.buffer.length,
+              note: 'Source file stored for reference only. AI recreate never reuses it.'
+            };
+          }
+          await setManagementStage(req, item, 'downloaded', item.download.note);
+        }
+      } else if (['loaded', 'downloading'].includes(item.stage)) {
+        await setManagementStage(req, item, 'downloaded', item.download.note || 'Source download step already done.');
+      }
+      // 2) Extract the source SEO detail.
+      if (!item.sourceSeo?.title || item.stage === 'downloaded') {
+        attemptedStage = 'seo_extracted';
+        item.sourceSeo = extractSourceSeo(post);
+        await setManagementStage(req, item, 'seo_extracted',
+          `SEO extracted: title, description, ${item.sourceSeo.hashtags.length} hashtag${item.sourceSeo.hashtags.length === 1 ? '' : 's'}` +
+          `${item.sourceSeo.views !== null ? `, ${item.sourceSeo.views} views` : ''}` +
+          `${item.sourceSeo.durationSeconds !== null ? `, ${item.sourceSeo.durationSeconds}s` : ''}.`);
+      }
+      // 3) AI recreates an original package from the topic/SEO.
+      attemptedStage = 'ai_recreating';
+      if (!job) job = (await createJobForPost(req, post, source)).job;
+      item.aiJobId = job.id;
+      const aiConfigured = Boolean(resolved.AI_API_KEY && settings.aiProvider &&
+        settings.aiProvider !== 'template' && settings.aiModel);
+      if (!job.package || (job.package.generatedBy === 'template' && aiConfigured)) {
+        await setManagementStage(req, item, 'ai_recreating',
+          'AI is recreating an original package from the topic and SEO. Source media and wording are not reused.');
+        job.package = await generateAiPackage(post, settings, resolved, fetchImpl);
+        job.error = null;
+        job.checklist = cleanChecklist({ ...job.checklist, script: true, visuals: true, voice: true, captions: true });
+        await transitionJob(req, job, 'voice_ready',
+          job.package.generatedBy === 'template'
+            ? 'Local template draft created. This is not AI-generated.'
+            : `AI package created with ${job.package.generatedBy}.`);
+      }
+      item.generatedSeo = adaptGeneratedSeo(item.sourceSeo, job.package);
+      await req.store.saveManagement(item);
+      if (!aiConfigured || job.package.generatedBy === 'template') {
+        item.resumeStage = 'ai_recreating';
+        await setManagementStage(req, item, 'ai_recreating',
+          'Waiting for AI provider: template draft only (not AI-generated). Add AI_API_KEY and choose provider/model; adapted SEO is ready and this item will recreate automatically.', true);
+        return item;
+      }
+      await setManagementStage(req, item, 'ai_recreating',
+        `Original AI package recreated with ${job.package.generatedBy}; SEO adapted in original wording.`);
+      // 4) Render worker renders the recreated package.
+      attemptedStage = 'rendering';
+      if (!job.renderedFileUrl) {
+        if (!resolved.RENDER_WORKER_URL) {
+          item.resumeStage = 'rendering';
+          await setManagementStage(req, item, 'rendering',
+            'Waiting for render worker: add RENDER_WORKER_URL and RENDER_WORKER_SECRET, or attach a rendered MP4 to the AI job.', true);
+          return item;
+        }
+        // Management schedules through its own gates; never let the render
+        // finish path auto-approve around them.
+        const safeSource = source ? { ...source, autoApprove: false } : null;
+        if (job.externalRenderId && job.stage !== 'failed') {
+          await setManagementStage(req, item, 'rendering', 'Render worker is rendering the recreated video.');
+          const polled = await pollRender(job, resolved, fetchImpl);
+          job.renderDetail = polled.detail;
+          if (polled.status === 'rendered' && polled.renderedFileUrl) {
+            job = await finishRenderedJob(req, job, post, safeSource, polled.renderedFileUrl, polled.detail, polled.assetLicences);
+          } else if (polled.status === 'needs_check') {
+            item.resumeStage = 'rendering';
+            await setManagementStage(req, item, 'needs_check', polled.detail);
+            return item;
+          } else if (polled.status === 'failed') {
+            job.externalRenderId = '';
+            await req.store.saveAiJob(job);
+            throw new Error(polled.detail || 'Render worker failed.');
+          } else {
+            item.resumeStage = 'rendering';
+            await setManagementStage(req, item, 'rendering', `Waiting for render worker: ${polled.detail}`, true);
+            return item;
+          }
+        } else {
+          if (job.stage === 'failed') job.externalRenderId = '';
+          await setManagementStage(req, item, 'rendering', 'Sending the recreated package to the render worker.');
+          job = await sendJobToRender(req, job, post, safeSource);
+        }
+        data = await req.store.dashboard();
+        job = (data.aiJobs || []).find(entry => entry.id === job.id) || job;
+        item.aiJobId = job.id;
+        video = managementVideoFor(data, item, job);
+        if (video && await syncManagementFromVideo(req, item, post, video, { skipFailed: true })) return item;
+        if (!job.renderedFileUrl) {
+          item.resumeStage = 'rendering';
+          await setManagementStage(req, item, 'rendering',
+            `Waiting for render worker: ${job.renderDetail || 'no rendered file returned yet.'}`, true);
+          return item;
+        }
+      }
+      await setManagementStage(req, item, 'rendering', 'Rendered MP4 is ready.');
+      // 5) Copyright + fact-check gates. High/blocked/fact holds the item.
+      attemptedStage = 'copyright_check';
+      await setManagementStage(req, item, 'copyright_check', 'Running copyright and fact-check gates.');
+      const report = await runCopyrightForJob(req, job, post);
+      item.copyright = { score: report.riskScore ?? report.score, level: report.level };
+      await req.store.saveManagement(item);
+      if (['high', 'blocked'].includes(report.level)) {
+        return holdManagementItem(req, item, post,
+          `Copyright gate held this item: risk ${item.copyright.score}/100 (${report.level}). Fix the findings or override manually; it was not posted.`);
+      }
+      const factBlocker = factGate(job, settings);
+      if (factBlocker) return holdManagementItem(req, item, post, `${factBlocker} Held, not posted.`);
+      const copyrightBlocker = await gateCopyrightReport(req, job, report, settings, { automatic: true });
+      if (copyrightBlocker) return holdManagementItem(req, item, post, `${copyrightBlocker} Held, not posted.`);
+      const connection = await req.store.getYouTubeConnection();
+      if (!connection || connection.status === 'needs_reconnect' || !settings.channelConfirmed ||
+          settings.testUploadStatus !== 'passed') {
+        item.resumeStage = 'copyright_check';
+        await setManagementStage(req, item, 'copyright_check',
+          `Copyright risk ${item.copyright.score}/100 (${report.level}) passed. Waiting for linked channel: connect YouTube once, confirm the channel, and pass the private test upload. Nothing was scheduled or posted.`, true);
+        return item;
+      }
+      // 6) Draft (deduped) + approve + cadence slot. Upload itself runs at
+      // the slot via auto-check with its claim, so nothing posts twice.
+      attemptedStage = 'scheduled';
+      video = await createDraftFromJob(req, job, post);
+      item.videoId = video.id;
+      if (['uploaded', 'needs_check', 'uploading'].includes(video.status) ||
+          (['scheduled', 'approved'].includes(video.status) && video.publishAt)) {
+        await syncManagementFromVideo(req, item, post, video);
+        return item;
+      }
+      if (['draft', 'failed'].includes(video.status) && item.generatedSeo?.title) {
+        const attribution = video.sourceAttribution || job.package.sourceAttribution || '';
+        const candidate = {
+          ...video,
+          title: item.generatedSeo.title,
+          description: [item.generatedSeo.description, attribution].filter(Boolean).join('\n\n'),
+          tags: item.generatedSeo.tags?.length ? item.generatedSeo.tags : video.tags,
+          pinnedComment: item.generatedSeo.pinnedComment || video.pinnedComment
+        };
+        candidate.reference = videoReference(candidate);
+        const clash = (await req.store.dashboard()).videos
+          .some(entry => entry.id !== video.id && entry.reference === candidate.reference);
+        if (!clash) Object.assign(video, candidate);
+      }
+      const fresh = await req.store.dashboard();
+      const approved = await approveVideo(req, { ...video }, fresh, false);
+      const slot = assignSlots(fresh.videos.filter(entry => entry.id !== approved.id), 1, {
+        dailyTime: settings.dailyTime, postsPerDay: settings.postsPerDay || 1,
+        spacingHours: settings.spacingHours || 4, timezone: settings.timezone || 'Asia/Karachi',
+        skipWeekdays: settings.skipWeekdays || [], startDate: settings.scheduleStartDate || ''
+      })[0];
+      Object.assign(video, approved, { status: 'scheduled', privacy: 'private', publishAt: slot });
+      video.reference = videoReference(video);
+      await req.store.saveVideo(video);
+      await transitionJob(req, job, 'scheduled', `Management System approved and scheduled for ${slot}.`);
+      item.videoId = video.id;
+      item.scheduledAt = slot;
+      item.resumeStage = '';
+      item.nextRetryAt = null;
+      await setManagementStage(req, item, 'scheduled',
+        `Scheduled for ${slot} (${settings.timezone || 'Asia/Karachi'} cadence). Upload runs at the slot via auto-check.`);
+      await setPostState(req, post, 'scheduled', item.history[item.history.length - 1].detail);
+      await event(req, video.id, 'management_scheduled', `${video.title} -> ${slot}`);
+      return item;
+    } catch (error) {
+      if (error.status === 423 && /copyright|fact-check/i.test(error.message)) {
+        return holdManagementItem(req, item, post, `${error.message} Held, not posted.`);
+      }
+      item.retryCount = Number(item.retryCount || 0) + 1;
+      item.resumeStage = attemptedStage;
+      item.nextRetryAt = new Date(Date.now() + backoffMs(item.retryCount)).toISOString();
+      await setManagementStage(req, item, 'failed', error.message);
+      await setPostState(req, post, 'failed', error.message);
+      return item;
+    }
+  };
+  const runManagement = async (req, { maxItems, budgetUsed = 0 } = {}) => {
+    const sync = await syncManagementItems(req);
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const managementPaused = Boolean(settings.managementPaused);
+    const automationPaused = Boolean(settings.automationPaused);
+    const paused = managementPaused || automationPaused;
+    const requested = maxItems === undefined || maxItems === null || maxItems === ''
+      ? (Number(settings.managementMaxPerRun) > 0
+        ? Number(settings.managementMaxPerRun)
+        : Number(settings.postsPerDay || 1))
+      : Number(maxItems);
+    const cap = Math.max(1, Math.min(20, Math.round(requested) || 1));
+    const effectiveCap = Math.max(0, cap - Math.max(0, Number(budgetUsed) || 0));
+    const summary = {
+      paused, managementPaused, automationPaused,
+      created: sync.created, total: sync.total, cap, effectiveCap,
+      processed: 0, synced: 0, advanced: [], counts: overviewCounts(sync.items)
+    };
+    if (paused) {
+      summary.skipped = managementPaused
+        ? 'Management System is paused. Nothing was advanced.'
+        : 'Automation is paused. Nothing was advanced.';
+      return summary;
+    }
+    summary.synced = await syncManagementVideoStates(req, sync.items);
+    const nowMs = Date.now();
+    const eligible = sync.items.filter(item =>
+      ['loaded', 'downloading', 'downloaded', 'seo_extracted', 'ai_recreating', 'rendering', 'copyright_check', 'failed']
+        .includes(item.stage) &&
+      !(item.nextRetryAt && new Date(item.nextRetryAt).getTime() > nowMs));
+    for (const item of eligible.slice(0, effectiveCap)) {
+      const result = await advanceManagementItem(req, item);
+      summary.processed += 1;
+      summary.advanced.push({
+        itemId: result.id, sourcePostId: result.sourcePostId,
+        title: result.generatedSeo?.title || result.sourceSeo?.title || '',
+        stage: result.stage, reason: result.reason || ''
+      });
+    }
+    summary.counts = overviewCounts(await req.store.listManagement());
+    return summary;
+  };
+  const managementNextAction = item => {
+    switch (item.stage) {
+      case 'loaded': return 'Download source file (reference only) and extract SEO.';
+      case 'downloading': return 'Finish storing the source file for reference.';
+      case 'downloaded': return 'Extract source SEO.';
+      case 'seo_extracted': return 'AI recreates an original package.';
+      case 'ai_recreating': return item.reason || 'AI recreates an original package.';
+      case 'rendering': return item.reason || 'Render worker renders the recreated video.';
+      case 'copyright_check': return item.reason || 'Run copyright and fact-check gates, then schedule.';
+      case 'scheduled': return `Upload at ${item.scheduledAt || 'the scheduled slot'} via auto-check.`;
+      case 'held': return `Review held item: ${item.reason || 'a gate held it.'}`;
+      case 'failed': return `Retry ${item.resumeStage || 'the failed stage'}${item.nextRetryAt ? ` after ${item.nextRetryAt}` : ''}.`;
+      case 'needs_check': return 'Check YouTube Studio. Do not blind-retry an uncertain upload.';
+      default: return '';
+    }
+  };
+  const buildManagementOverview = async req => {
+    const sync = await syncManagementItems(req);
+    await syncManagementVideoStates(req, sync.items);
+    const items = oldestManagementFirst(await req.store.listManagement());
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const activeAccounts = (data.sources || []).filter(managementEligibleSource).map(source => {
+      const own = items.filter(item => item.sourceId === source.id);
+      return {
+        sourceId: source.id, platform: source.platform,
+        handle: source.handle || '', name: source.name || '',
+        managementEnabled: Boolean(source.managementEnabled), fullAuto: Boolean(source.fullAuto),
+        total: own.length, counts: overviewCounts(own)
+      };
+    });
+    const blockers = activeAccounts.length
+      ? [...(settings.managementPaused ? ['Management System is paused. Resume it to keep the pipeline moving.'] : []),
+        ...(await fullAutoBlockers(req, data))]
+      : ['No account has Management or Full Auto enabled yet. Enable Management on a watched account to start the pipeline.'];
+    return {
+      paused: Boolean(settings.managementPaused || settings.automationPaused),
+      managementPaused: Boolean(settings.managementPaused),
+      automationPaused: Boolean(settings.automationPaused),
+      counts: overviewCounts(items), total: items.length,
+      activeAccounts,
+      nextActions: items.filter(item => item.stage !== 'uploaded').slice(0, 10).map(item => ({
+        itemId: item.id,
+        title: item.generatedSeo?.title || item.sourceSeo?.title || '',
+        stage: item.stage, action: managementNextAction(item)
+      })),
+      blockers: [...new Set(blockers)]
+    };
+  };
+
+  app.get('/api/management/overview', route(async (req, res) => {
+    res.json({ ok: true, ...(await buildManagementOverview(req)) });
+  }));
+  app.get('/api/management/pipeline', route(async (req, res) => {
+    const sync = await syncManagementItems(req);
+    await syncManagementVideoStates(req, sync.items);
+    let items = oldestManagementFirst(await req.store.listManagement());
+    const counts = overviewCounts(items);
+    const stage = String(req.query.stage || '');
+    if (stage) {
+      if (!MANAGEMENT_STAGES.includes(stage)) throw fail(`Stage must be one of: ${MANAGEMENT_STAGES.join(', ')}.`, 400);
+      items = items.filter(item => item.stage === stage);
+    }
+    const sourceId = String(req.query.sourceId || '');
+    if (sourceId) items = items.filter(item => item.sourceId === sourceId);
+    const query = String(req.query.q || '').trim().toLowerCase();
+    if (query) {
+      items = items.filter(item => [
+        item.sourceSeo?.title, item.generatedSeo?.title, item.sourceSeo?.author,
+        item.platform, item.stage, item.reason
+      ].join(' ').toLowerCase().includes(query));
+    }
+    const sort = String(req.query.sort || 'oldest');
+    if (!['oldest', 'newest'].includes(sort)) throw fail('Sort must be oldest or newest.', 400);
+    if (sort === 'newest') items = [...items].reverse();
+    res.json({ ok: true, items, total: items.length, counts });
+  }));
+  app.post('/api/management/run-now', route(async (req, res) => {
+    const maxItems = req.body?.maxItems;
+    if (maxItems !== undefined && (!Number.isFinite(Number(maxItems)) || Number(maxItems) < 1)) {
+      throw fail('maxItems must be a positive number.', 400);
+    }
+    const summary = await runManagement(req, { maxItems });
+    res.json({ ok: true, summary, overview: await buildManagementOverview(req) });
+  }));
+  const setManagementPaused = paused => route(async (req, res) => {
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings, id: 'settings', managementPaused: paused };
+    await req.store.saveSettings(settings);
+    await event(req, null, paused ? 'management_paused' : 'management_resumed',
+      paused ? 'Management System paused by user.' : 'Management System resumed by user.');
+    res.json({ ok: true, paused });
+  });
+  app.post('/api/management/pause', setManagementPaused(true));
+  app.post('/api/management/resume', setManagementPaused(false));
+  app.post('/api/management/items/:id/retry', route(async (req, res) => {
+    const item = (await req.store.listManagement()).find(entry => entry.id === req.params.id);
+    if (!item) throw fail('Management item not found.', 404);
+    if (item.stage === 'uploaded') return res.json({ ok: true, item });
+    if (['failed', 'held'].includes(item.stage)) item.stage = item.resumeStage || 'loaded';
+    if (item.stage === 'needs_check' && item.resumeStage === 'rendering') item.stage = 'rendering';
+    item.nextRetryAt = null;
+    await req.store.saveManagement(item);
+    // A failed render job must be re-sent, not polled forever.
+    const data = await req.store.dashboard();
+    const job = (data.aiJobs || []).find(entry => entry.id === item.aiJobId);
+    if (job && job.stage === 'failed' && job.externalRenderId) {
+      job.externalRenderId = '';
+      await req.store.saveAiJob(job);
+    }
+    const advanced = await advanceManagementItem(req, item);
+    return res.json({ ok: true, item: advanced });
+  }));
+  app.put('/api/sources/:id/management', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    if (typeof req.body.enabled !== 'boolean') throw fail('Send enabled as true or false.', 400);
+    source.managementEnabled = req.body.enabled;
+    source.updatedAt = now();
+    await req.store.saveSource(source);
+    let created = 0;
+    if (req.body.enabled) created = (await syncManagementItems(req, { sourceId: source.id })).created;
+    const queued = (await req.store.listManagement())
+      .filter(item => item.sourceId === source.id).length;
+    await event(req, null, req.body.enabled ? 'management_enabled' : 'management_disabled',
+      `${source.platform}: ${source.handle || source.accountId}`);
+    const message = req.body.enabled
+      ? `Management is on for this account. ${queued} video${queued === 1 ? '' : 's'} in the pipeline, oldest first; the system downloads, extracts SEO, recreates with AI, renders, checks copyright, schedules, and uploads by itself.`
+      : 'Management is off for this account. Pipeline items are kept; nothing will advance for it.';
+    res.json({ ok: true, source, queued, created, message });
+  }));
+
   app.get('/api/watcher', route(async (req, res) => {
     const data = await dashboard(req);
     res.json({
@@ -1790,6 +2232,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       added = ingest.saved.length;
       duplicates = ingest.duplicates;
       if (source.fullAuto) await queueLoadedPosts(req, source);
+      if (source.managementEnabled || source.fullAuto) await syncManagementItems(req);
       note = 'Loaded this post.';
       limited = parsed.platform !== 'youtube';
       needsVideoLinks = limited;
@@ -1810,6 +2253,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
           added += ingest.saved.length;
           duplicates += ingest.duplicates;
           if (source.fullAuto) await queueLoadedPosts(req, source);
+          if (source.managementEnabled || source.fullAuto) await syncManagementItems(req);
         }
       }
     }
@@ -2653,6 +3097,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   const EDITABLE_SETTINGS = [
     'dailyTime', 'timezone', 'category', 'categoryId', 'language', 'defaultPrivacy',
     'madeForKids', 'syntheticMedia', 'paidPlacement', 'approvalRequired', 'automationPaused',
+    'managementPaused', 'managementMaxPerRun',
     'channelName', 'channelHandle', 'channelUrl', 'postsPerDay', 'spacingHours',
     'scheduleStartDate', 'shuffleOrder', 'skipWeekdays', 'autoScheduleEnabled',
     'retryPolicy', 'maxUploadsPerRun', 'maxUploadsPerDay', 'autoCheckIntervalMinutes',
@@ -2674,6 +3119,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (!['public', 'unlisted', 'private'].includes(settings.defaultPrivacy)) throw new Error('Default privacy is invalid.');
     if (!['manual', 'safe_auto'].includes(settings.retryPolicy)) throw new Error('Retry policy must be manual or safe_auto.');
     settings.postsPerDay = Math.max(1, Math.min(6, Number(settings.postsPerDay || 1)));
+    settings.managementPaused = Boolean(settings.managementPaused);
+    // 0 means: use the postsPerDay cadence as the per-run cap.
+    settings.managementMaxPerRun = Math.max(0, Math.min(20, Math.round(Number(settings.managementMaxPerRun) || 0)));
     settings.spacingHours = Math.max(1, Math.min(12, Number(settings.spacingHours || 4)));
     settings.maxUploadsPerRun = Math.max(1, Math.min(20, Number(settings.maxUploadsPerRun || 3)));
     settings.maxUploadsPerDay = Math.max(1, Math.min(50, Number(settings.maxUploadsPerDay || 6)));
@@ -2862,7 +3310,12 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   };
   app.post('/api/auto-check', route(async (req, res) => {
     const fullAuto = await runFullAutoQueues(req);
-    res.json({ ok: true, fullAuto, ...(await runAutoCheck(req, Boolean(req.body.processDue))) });
+    // Shared cadence: items Full Auto just scheduled count against the
+    // management per-run cap, so one run never schedules past postsPerDay.
+    const budgetUsed = fullAuto.advanced.reduce((sum, entry) =>
+      sum + entry.results.filter(result => ['scheduled', 'posted'].includes(result.state)).length, 0);
+    const management = await runManagement(req, { budgetUsed });
+    res.json({ ok: true, fullAuto, management, ...(await runAutoCheck(req, Boolean(req.body.processDue))) });
   }));
   // Vercel Cron calls this with CRON_SECRET. It uploads only due, approved, stored files.
   app.get('/api/cron/auto-check', route(async (req, res) => {
@@ -2877,16 +3330,14 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       const scopedReq = { user, store: scopedStore(ownerId), protocol: req.protocol, get: name => req.get(name) };
       const watcher = await runWatcherCron(scopedReq);
       const fullAuto = await runFullAutoQueues(scopedReq);
-      results.push({ ownerId, watcher, fullAuto, ...(await runAutoCheck(scopedReq, true)) });
+      const budgetUsed = fullAuto.advanced.reduce((sum, entry) =>
+        sum + entry.results.filter(result => ['scheduled', 'posted'].includes(result.state)).length, 0);
+      const management = await runManagement(scopedReq, { budgetUsed });
+      results.push({ ownerId, watcher, fullAuto, management, ...(await runAutoCheck(scopedReq, true)) });
     }
     if (!results.length) return res.status(401).json({ ok: false, error: 'Invalid cron secret, or CRON_SECRET is not set.' });
     return res.json({ ok: true, usersProcessed: results.length, results });
   }));
-  app.post('/api/dry-run', route(async (req, res) => {
-    const data = await dashboard(req);
-    res.json({ ok: true, dryRun: data.dryRun });
-  }));
-
   // Backend identity for the root URL (this deployment serves API only).
   app.get('/', (req, res) => {
     res.json({

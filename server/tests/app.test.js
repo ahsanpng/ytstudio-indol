@@ -93,15 +93,12 @@ test('duplicate drafts return the existing video', async () => {
 });
 
 
-import { ideaVariations, metadataPack, metadataQuality, scoreIdea, scriptMetrics } from '../src/utils.js';
+import { metadataPack, metadataQuality, scoreIdea, scriptMetrics } from '../src/utils.js';
 
-test('idea scoring and template variations are deterministic', () => {
+test('video scoring is deterministic', () => {
   const scores = scoreIdea({ title: 'Why Are Sharks Older Than Trees?', hook: 'Sharks came first.' });
   assert.ok(scores.overall > 50);
   assert.ok(scores.factRisk >= 0 && scores.factRisk <= 100);
-  const variations = ideaVariations('the sky is blue', 'Earth', 'Why?');
-  assert.equal(variations.length, 6);
-  assert.match(variations[0].source, /Template/);
 });
 
 test('script metrics enforce the production window', () => {
@@ -127,11 +124,10 @@ test('metadata quality and export pack keep safety defaults', () => {
 
 test('bulk approve schedules drafts into private slots', async () => {
   await withServer(async base => {
-    const created = await fetch(`${base}/api/pipeline`, {
+    const draft = await fetch(`${base}/api/videos`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Why Do Penguins Huddle?', hook: 'They share heat to survive.', category: 'Science', format: 'Why?' })
+      body: JSON.stringify({ title: 'Why Do Penguins Huddle?', script: 'They share heat to survive.', category: 'Science', format: 'Why?' })
     }).then(res => res.json());
-    const draft = await fetch(`${base}/api/pipeline/${created.item.id}/to-draft`, { method: 'POST' }).then(res => res.json());
     const bulk = await fetch(`${base}/api/videos/bulk`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: [(await fetch(`${base}/api/dashboard`).then(r => r.json())).videos[0].id, draft.video.id], action: 'approve_schedule' })
@@ -141,25 +137,6 @@ test('bulk approve schedules drafts into private slots', async () => {
     assert.notEqual(bulk.results[0].video.publishAt, bulk.results[1].video.publishAt);
   });
 });
-
-test('production update derives source and script checklist', async () => {
-  await withServer(async base => {
-    const script = Array.from({ length: 60 }, (_, i) => `fact${i}`).join(' ') + '.';
-    const created = await fetch(`${base}/api/pipeline`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Why Is the Sky Blue?', hook: 'Sunlight is white.' })
-    }).then(res => res.json());
-    const data = await fetch(`${base}/api/pipeline/${created.item.id}/production`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ script, source1: 'NASA', source2: 'Britannica', checklist: { visuals: true } })
-    }).then(res => res.json());
-    assert.equal(data.item.factCheckStatus, 'two_sources');
-    assert.equal(data.item.checklist.sources, true);
-    assert.equal(data.item.checklist.script, true);
-    assert.equal(data.item.checklist.visuals, true);
-  });
-});
-
 
 test('calendar fill and export endpoints work without uploading', async () => {
   await withServer(async base => {
@@ -776,9 +753,9 @@ test('simulated demo reset: recreated account restores workspace from backup', a
       body: JSON.stringify({ name: 'Reset Creator', email: 'reset@example.com', password: 'password-123' })
     }).then(r => r.json());
     const auth = { Authorization: `Bearer ${signup.token}`, 'Content-Type': 'application/json' };
-    await fetch(`${firstBase}/api/pipeline`, {
+    await fetch(`${firstBase}/api/videos`, {
       method: 'POST', headers: auth,
-      body: JSON.stringify({ title: 'Why Does Ice Float?', hook: 'Ice is less dense than water.', category: 'Science', format: 'Why?' })
+      body: JSON.stringify({ title: 'Why Does Ice Float?', script: 'Ice is less dense than water.', category: 'Science', format: 'Why?' })
     });
     exported = await fetch(`${firstBase}/api/workspace/export`, { headers: auth }).then(r => r.json());
   } finally { first.close(); }
@@ -806,7 +783,9 @@ test('simulated demo reset: recreated account restores workspace from backup', a
     }).then(r => r.json());
     assert.equal(imported.restored, true);
     const dashboard = await fetch(`${secondBase}/api/dashboard`, { headers: auth }).then(r => r.json());
-    assert.ok(dashboard.pipeline.some(item => item.title === 'Why Does Ice Float?'));
+    assert.ok(dashboard.videos.some(video => video.title === 'Why Does Ice Float?'));
+    // Existing pipeline data still round-trips through export/import.
     assert.equal(dashboard.pipeline.length, exported.workspace.pipeline.length);
+    assert.ok(dashboard.pipeline.some(item => item.title === exported.workspace.pipeline[0].title));
   } finally { second.close(); }
 });

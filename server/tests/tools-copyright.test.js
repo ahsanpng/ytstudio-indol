@@ -59,38 +59,6 @@ test('metadata-score returns score, level, and contract checks', async () => {
   });
 });
 
-test('script-check uses owner settings for duration, scenes, and sources', async () => {
-  await withServer(async (base, auth) => {
-    const script = Array.from({ length: 65 }, (_, i) => `word${i}`).join(' ') + '.';
-    const ready = await json(base, '/api/tools/script-check', auth, 'POST', {
-      hook: 'Why does this strange fact happen?', script,
-      source1: 'https://example.com/a', source2: 'https://example.com/b'
-    }).then(r => r.json());
-    assert.equal(ready.ok, true);
-    assert.equal(ready.wordCount, 65);
-    assert.ok(ready.durationSeconds >= 20 && ready.durationSeconds <= 30);
-    assert.ok(ready.sceneEstimate >= 10 && ready.sceneEstimate <= 12);
-    assert.equal(ready.ready, true);
-    assert.equal(ready.settings.wordsPerMinute, 158);
-
-    const notReady = await json(base, '/api/tools/script-check', auth, 'POST', {
-      hook: 'Sky fact', script: 'Too short.', source1: 'https://example.com/a'
-    }).then(r => r.json());
-    assert.equal(notReady.ready, false);
-    assert.equal(notReady.checks.find(check => check.id === 'sources').passed, false);
-
-    // Changing wordsPerMinute in settings changes the estimate.
-    await json(base, '/api/settings', auth, 'PUT', { wordsPerMinute: 100 });
-    const slower = await json(base, '/api/tools/script-check', auth, 'POST', {
-      hook: 'Why does this strange fact happen?', script,
-      source1: 'https://example.com/a', source2: 'https://example.com/b'
-    }).then(r => r.json());
-    assert.equal(slower.settings.wordsPerMinute, 100);
-    assert.ok(slower.durationSeconds > ready.durationSeconds);
-    assert.equal(slower.ready, false);
-  });
-});
-
 test('bulk-validate parses CSV and JSON, reports row errors, dedupes, caps, saves nothing', async () => {
   await withServer(async (base, auth) => {
     const before = await json(base, '/api/dashboard', auth).then(r => r.json());
@@ -130,25 +98,6 @@ test('bulk-validate parses CSV and JSON, reports row errors, dedupes, caps, save
 
     const after = await json(base, '/api/dashboard', auth).then(r => r.json());
     assert.equal(after.videos.length, before.videos.length); // validate never saves
-  });
-});
-
-test('variations are template-labelled on new and legacy routes', async () => {
-  await withServer(async (base, auth) => {
-    const byTitle = await json(base, '/api/tools/variations', auth, 'POST', { title: 'the sky is blue' })
-      .then(r => r.json());
-    assert.equal(byTitle.ok, true);
-    assert.equal(byTitle.label, 'Template, not AI');
-    assert.ok(byTitle.variations.length >= 1);
-    const byTopic = await json(base, '/api/tools/variations', auth, 'POST', { topic: 'Roman concrete' })
-      .then(r => r.json());
-    assert.equal(byTopic.label, 'Template, not AI');
-    const legacy = await json(base, '/api/ideas/variations', auth, 'POST', { topic: 'Roman concrete' })
-      .then(r => r.json());
-    assert.equal(legacy.label, 'Template, not AI');
-    assert.ok(legacy.variations.length >= 1);
-    const empty = await json(base, '/api/tools/variations', auth, 'POST', {});
-    assert.equal(empty.status, 400);
   });
 });
 
@@ -295,9 +244,7 @@ test('new endpoints require auth (401 JSON)', async () => {
   await withServer(async base => {
     for (const [method, path, body] of [
       ['POST', '/api/tools/metadata-score', {}],
-      ['POST', '/api/tools/script-check', {}],
       ['POST', '/api/tools/bulk-validate', { text: 'title\nx' }],
-      ['POST', '/api/tools/variations', { title: 'sky' }],
       ['GET', '/api/settings/defaults', undefined],
       ['POST', '/api/copyright/test', { adhoc: ORIGINAL_ADHOC }],
       ['GET', '/api/copyright/history?videoId=x', undefined],
@@ -494,5 +441,46 @@ test('workspace export is secret-free and owner-scoped; import restores without 
     const otherSecrets = await json(base, '/api/secrets', other).then(r => r.json());
     const aiKey = otherSecrets.secrets.find(secret => secret.key === 'AI_API_KEY');
     assert.equal(aiKey.configured, false);
+  });
+});
+
+test('removed dead-feature routes are 404; core dashboard/calendar/bulk dryRun still work', async () => {
+  await withServer(async (base, auth) => {
+    for (const [method, path] of [
+      ['GET', '/api/insights'],
+      ['POST', '/api/ideas/variations'],
+      ['POST', '/api/ideas/score'],
+      ['POST', '/api/tools/variations'],
+      ['POST', '/api/tools/script-check'],
+      ['POST', '/api/pipeline'],
+      ['PUT', '/api/pipeline/some-id'],
+      ['PUT', '/api/pipeline/some-id/production'],
+      ['DELETE', '/api/pipeline/some-id'],
+      ['POST', '/api/pipeline/some-id/to-draft'],
+      ['POST', '/api/dry-run']
+    ]) {
+      const res = await json(base, path, auth, method, method === 'GET' || method === 'DELETE' ? undefined : {});
+      assert.equal(res.status, 404, `${method} ${path}`);
+      assert.equal((await res.json()).ok, false);
+    }
+    // Dashboard keeps pipeline data + calendar coverage, drops dryRun/insights payload.
+    const dash = await json(base, '/api/dashboard', auth).then(r => r.json());
+    assert.ok(Array.isArray(dash.pipeline));
+    assert.equal(typeof dash.insights.coverage.percent, 'number');
+    assert.deepEqual(Object.keys(dash.insights), ['coverage']);
+    assert.equal(dash.dryRun, undefined);
+    const calendar = await json(base, '/api/calendar', auth).then(r => r.json());
+    assert.equal(calendar.ok, true);
+    assert.equal(typeof calendar.coverage.percent, 'number');
+    // Bulk import dryRun flag is a different, core feature: preview saves nothing.
+    const preview = await json(base, '/api/videos/import', auth, 'POST', {
+      dryRun: true,
+      rows: [{ title: 'Why Does Ice Float?', fileName: 'ice.mp4', tags: ['science', 'shorts'] }]
+    }).then(r => r.json());
+    assert.equal(preview.ok, true);
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.created, 0);
+    const after = await json(base, '/api/dashboard', auth).then(r => r.json());
+    assert.ok(!after.videos.some(video => video.title === 'Why Does Ice Float?'));
   });
 });

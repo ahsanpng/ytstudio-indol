@@ -291,7 +291,11 @@ test('full auto cron: gates pass -> scheduled -> mock upload posted once', async
   };
   await withServer(async (base, auth, signup, store) => {
     await json(base, '/api/settings', auth, 'PUT', {
-      aiProvider: 'openai', aiModel: 'test-model', watcherRequireFactCheck: false
+      aiProvider: 'openai', aiModel: 'test-model', watcherRequireFactCheck: false,
+      // Start tomorrow so the first cron cannot upload inside auto-check's
+      // 2-hour due window when the suite runs near the 19:00 PKT slot.
+      scheduleStartDate: new Date(Date.now() + 24 * 60 * 60 * 1000)
+        .toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' })
     });
     await store.saveYouTubeConnection(signup.user.id, {
       id: 'yt-connection', status: 'connected', channelId: 'UCmine12345678901234567',

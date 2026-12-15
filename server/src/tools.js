@@ -1,14 +1,11 @@
-// Server-side creator tools. The frontend is interface-only: scoring,
-// script checks, bulk parsing/validation, and template variations live here.
+// Server-side creator tools. The frontend is interface-only: metadata
+// scoring and bulk parsing/validation live here.
 import {
-  CATEGORIES, DEFAULT_SETTINGS, FORMATS, ideaVariations, metadataQuality,
-  parseCsv, validateVideo, videoReference, wordCount
+  CATEGORIES, FORMATS, metadataQuality, parseCsv, validateVideo,
+  videoReference, wordCount
 } from './utils.js';
 
-export const TEMPLATE_LABEL = 'Template, not AI';
 export const BULK_ROW_LIMIT = 200;
-
-const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 // Tags arrive as an array or a comma/semicolon/pipe separated string.
 export function parseTags(value) {
@@ -53,36 +50,6 @@ export function metadataScore(input = {}) {
   const score = applicable ? Math.round(earned / applicable * 100) : 0;
   const level = score >= 85 ? 'excellent' : score >= 70 ? 'good' : score >= 45 ? 'fair' : 'weak';
   return { score, level, checks };
-}
-
-// Script readiness against the owner's production settings.
-export function scriptCheck(input = {}, settings = {}) {
-  const wordsPerMinute = clamp(Number(settings.wordsPerMinute) || DEFAULT_SETTINGS.wordsPerMinute, 60, 300);
-  const targetSeconds = clamp(Number(settings.targetDurationSeconds) || DEFAULT_SETTINGS.targetDurationSeconds, 10, 60);
-  const sourcesRequired = clamp(Number(settings.factCheckSourcesRequired ?? DEFAULT_SETTINGS.factCheckSourcesRequired), 0, 2);
-  const minScenes = clamp(Number(settings.minScenes) || DEFAULT_SETTINGS.minScenes, 1, 30);
-  const maxScenes = Math.max(minScenes, clamp(Number(settings.maxScenes) || DEFAULT_SETTINGS.maxScenes, 1, 30));
-  const hook = String(input.hook || '');
-  const script = String(input.script || '');
-  const words = wordCount(script);
-  const hookWords = wordCount(hook);
-  const durationSeconds = words ? Math.round(words / wordsPerMinute * 60 * 10) / 10 : 0;
-  const sceneEstimate = durationSeconds ? clamp(Math.round(durationSeconds / 2.5), 1, 16) : 0;
-  const sources = [input.source1, input.source2].filter(value => String(value || '').trim()).length;
-  const checks = [
-    { id: 'hook-length', label: 'Hook is 4-14 words', passed: hookWords >= 4 && hookWords <= 14, fix: 'Tighten the hook to 4-14 words so it lands in the first second.' },
-    { id: 'hook-curiosity', label: 'Hook opens a curiosity gap', passed: /\?|why|how|but|really|never|first/i.test(hook), fix: 'Use Why/How, a question, or a contrast in the hook.' },
-    { id: 'script-length', label: 'Script is 50-80 words', passed: words >= 50 && words <= 80, fix: `Script is ${words} words; aim for 50-80 words.` },
-    { id: 'duration', label: `Duration is 20-30 seconds near the ${targetSeconds}s target`, passed: durationSeconds >= 20 && durationSeconds <= 30 && Math.abs(durationSeconds - targetSeconds) <= Math.max(4, targetSeconds * 0.25), fix: `At ${wordsPerMinute} words per minute this reads as ${durationSeconds}s; adjust the script toward ${targetSeconds}s.` },
-    { id: 'scenes', label: `Scene estimate is ${minScenes}-${maxScenes}`, passed: sceneEstimate >= minScenes && sceneEstimate <= maxScenes, fix: `About ${sceneEstimate} scenes estimated; plan ${minScenes}-${maxScenes} different visuals, none over 3 seconds.` },
-    { id: 'payoff', label: 'Script ends with a payoff sentence', passed: /[.!]$/.test(script.trim()) && words >= 35, fix: 'End with a clear payoff sentence.' },
-    { id: 'sources', label: `Fact-check sources: ${sourcesRequired} required`, passed: sources >= sourcesRequired, fix: `Add ${sourcesRequired} independent reliable source${sourcesRequired === 1 ? '' : 's'} before production.` }
-  ];
-  return {
-    wordCount: words, hookWordCount: hookWords, durationSeconds, sceneEstimate,
-    checks, ready: checks.every(check => check.passed),
-    settings: { wordsPerMinute, targetDurationSeconds: targetSeconds, factCheckSourcesRequired: sourcesRequired }
-  };
 }
 
 // One normalized bulk row. Shared by bulk-validate and bulk import so the
@@ -151,12 +118,3 @@ export function bulkValidate(input = {}) {
   return { rows, errors, count: rows.length, totalRows: parsed.length, format: detected };
 }
 
-// Template title variations. Honestly labelled: this is not AI.
-export function titleVariations(input = {}) {
-  const category = CATEGORIES.includes(input.category) ? input.category : 'Science';
-  const format = FORMATS.includes(input.format) ? input.format : 'Why?';
-  return {
-    variations: ideaVariations(input.topic || input.title, category, format),
-    label: TEMPLATE_LABEL
-  };
-}

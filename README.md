@@ -12,8 +12,8 @@ Vercel serverless function.
 ## Architecture: backend owns logic, frontend is interface-only
 
 All business logic lives here: auth/sessions, database, secrets, media
-storage, scheduling, metadata/script scoring, bulk parsing and validation,
-template variations, settings defaults, Source Watcher, AI packages, and the
+storage, scheduling, metadata scoring, bulk parsing and validation,
+settings defaults, Source Watcher, Management System, AI packages, and the
 Copyright Testing tool. The frontend renders forms and results from these
 endpoints; it must not compute scores, parse bulk files, hold bearer tokens,
 keep device backups, or upload to Blob directly.
@@ -44,8 +44,7 @@ keep device backups, or upload to Blob directly.
 - `api/index.js` — Vercel serverless entry (reuses one app/store per warm instance)
 - `server/src/` — API routes (`app.js`), store, models, YouTube OAuth/upload,
   Source Watcher (`watcher.js`), Copyright Testing (`copyright.js`), creator
-  tools (`tools.js`: metadata score, script check, bulk validate, template
-  variations), workspace export/import
+  tools (`tools.js`: metadata score, bulk validate), workspace export/import
 - `server/tests/` — backend tests (`npm test`)
 
 ## Creator tools and Copyright Testing endpoints
@@ -54,15 +53,10 @@ All require auth, are owner-scoped, and answer JSON errors.
 
 - `POST /api/tools/metadata-score` `{title, description, tags, coverText, fileUrl?}`
   → `{ok, score, level, checks:[{id, label, passed, fix}]}` (tags: array or string)
-- `POST /api/tools/script-check` `{hook, script, source1, source2}`
-  → `{ok, wordCount, durationSeconds, sceneEstimate, checks, ready}` using the
-  owner's settings (words per minute, target seconds, sources required)
 - `POST /api/tools/bulk-validate` `{text, format?: csv|json|auto}`
   → `{ok, rows, errors:[{row, message}], count}` — parse, validate, and
   dedupe within the file server-side, capped at 200 rows, nothing saved.
   Row numbers are 1-based data rows (CSV header not counted).
-- `POST /api/tools/variations` `{title, topic?}` → `{ok, variations, label:
-  "Template, not AI"}` (legacy `POST /api/ideas/variations` still works)
 - `GET /api/settings/defaults` → `{ok, defaults}` — canonical defaults from
   `utils.js`; the frontend must not hardcode its own
 - `POST /api/copyright/test` — one of `{videoId}`, `{jobId}`, or

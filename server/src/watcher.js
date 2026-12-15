@@ -63,6 +63,7 @@ export function validateSource(input = {}, settings = {}) {
     autoCreateDraft: input.autoCreateDraft ?? defaults.autoCreateDraft,
     autoApprove: Boolean(input.autoApprove ?? defaults.autoApprove),
     fullAuto: Boolean(input.fullAuto),
+    managementEnabled: Boolean(input.managementEnabled),
     maxPostsPerCheck: Math.max(1, Math.min(50, Number(input.maxPostsPerCheck || defaults.maxPostsPerCheck))),
     includeKeywords: list(input.includeKeywords),
     excludeKeywords: list(input.excludeKeywords)

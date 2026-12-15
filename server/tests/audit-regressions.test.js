@@ -200,7 +200,7 @@ test('adding the same watched source twice returns the existing source', async (
   });
 });
 
-test('pipeline delete of a missing item is 404', async () => {
+test('removed pipeline routes are 404', async () => {
   await withServer(async (base, auth) => {
     const res = await json(base, '/api/pipeline/nope-not-real', auth, 'DELETE');
     assert.equal(res.status, 404);

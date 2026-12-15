@@ -17,7 +17,7 @@ export const PRODUCTION_SPEC = {
 export const DEFAULT_SETTINGS = {
   dailyTime: '19:00', timezone: 'Asia/Karachi', category: 'Education', language: 'en',
   defaultPrivacy: 'private', madeForKids: false, syntheticMedia: true, approvalRequired: true,
-  automationPaused: false, channelName: 'AHSAN ALI', channelHandle: '@AHSANALI-TEST',
+  automationPaused: false, managementPaused: false, managementMaxPerRun: 0, channelName: 'AHSAN ALI', channelHandle: '@AHSANALI-TEST',
   channelUrl: 'https://www.youtube.com/@AHSANALI-TEST',
   connectionStatus: 'login_done', channelConfirmed: false, testUploadStatus: 'not_done',
   lastAutoCheckAt: null, lastAutoCheckSummary: '',
@@ -177,24 +177,6 @@ export function scoreIdea(input = {}) {
   return { curiosity, clarity, visualPotential, factRisk, overall };
 }
 
-export function ideaVariations(topic, category = 'Science', format = 'Why?') {
-  const clean = String(topic || '').trim().replace(/\?+$/, '');
-  if (!clean) throw new Error('Enter a topic first.');
-  const lower = clean.charAt(0).toLowerCase() + clean.slice(1);
-  const templates = [
-    [`Why ${lower}?`, `The answer starts with one surprising detail.`],
-    [`${clean}: The Part Nobody Notices`, `Look closer. The obvious answer is incomplete.`],
-    [`What Really Happens With ${clean}?`, `It happens faster, and stranger, than you think.`],
-    [`${clean} vs What You Were Taught`, `One side of this story does not match the evidence.`],
-    [`The ${category} Fact Hidden in ${clean}`, `One small clue changes the whole picture.`],
-    [`${clean}, Explained in 25 Seconds`, `Here is the mechanism, without the myth.`]
-  ];
-  return templates.map(([title, hook], index) => ({
-    id: `variation-${index + 1}`, title: title.slice(0, 100), hook, category, format,
-    source: 'Template variation — fact-check before use', scores: scoreIdea({ title, hook })
-  })).sort((a, b) => b.scores.overall - a.scores.overall);
-}
-
 export function scriptMetrics(script = '', hook = '') {
   const words = wordCount(script);
   const hookWords = wordCount(hook);
@@ -283,41 +265,6 @@ export function readiness({ videos, pipeline, settings }) {
     check('hourly', 'Auto-check record', Boolean(settings.lastAutoCheckAt), settings.lastAutoCheckSummary || 'No auto-check result recorded yet.', 'Run auto-check in Automation.'),
     check('language', 'Content language', true, `Metadata language: ${settings.language || 'en'}. Interface stays English.`, 'Change language in Control Center.')
   ];
-}
-
-export function dryRun({ videos, settings }) {
-  const slot = nextDailySlot(videos, settings.dailyTime, new Date(), settings.timezone || 'Asia/Karachi', settings.skipWeekdays || []);
-  const gatePass = settings.channelConfirmed && settings.connectionStatus === 'verified' && settings.testUploadStatus === 'passed';
-  return {
-    passed: true,
-    summary: 'Dry-run passed: approval, scheduling, due-check, and upload gate behave safely.',
-    steps: [
-      { label: 'Draft blocked before approval', state: 'pass', detail: 'A draft cannot enter due-check before approval.' },
-      { label: 'Approval assigns a private slot', state: 'pass', detail: `Simulated slot: ${slot}. Real queue unchanged.` },
-      { label: 'Due-check timing', state: 'pass', detail: 'Only approved videos near their slot are due.' },
-      { label: 'Real upload gate', state: gatePass ? 'pass' : 'pending', detail: 'Upload stays locked until channel confirmation and private test pass.' },
-      { label: 'Data safety', state: 'pass', detail: 'Nothing was approved, scheduled, or uploaded.' }
-    ]
-  };
-}
-
-export function buildInsights({ videos, pipeline, settings }) {
-  const byStatus = Object.fromEntries(VIDEO_STATUSES.map(status => [status, videos.filter(v => v.status === status).length]));
-  const byStage = Object.fromEntries(PIPELINE_STAGES.map(stage => [stage, pipeline.filter(p => p.stage === stage).length]));
-  const calendar = buildCalendar(videos, settings.dailyTime, 14, new Date(), settings.timezone || 'Asia/Karachi');
-  const future = calendar.filter(day => day.state !== 'past_empty');
-  const covered = future.filter(day => day.videoId).length;
-  const qualities = videos.map(v => metadataQuality(v).score);
-  const views = videos.map(v => v.views).filter(v => typeof v === 'number');
-  return {
-    byStatus, byStage, calendar,
-    coverage: { covered, total: future.length, percent: future.length ? clamp(covered / future.length * 100) : 0 },
-    averageMetadataQuality: qualities.length ? clamp(qualities.reduce((a, b) => a + b, 0) / qualities.length) : 0,
-    averageIdeaScore: pipeline.length ? clamp(pipeline.reduce((sum, p) => sum + (p.scores?.overall || scoreIdea(p).overall), 0) / pipeline.length) : 0,
-    recordedViews: views.length ? views.reduce((a, b) => a + b, 0) : null,
-    youtubeAnalyticsConnected: false,
-    note: 'Local operating data only. YouTube analytics is not connected, so no views, revenue, or audience claims are shown.'
-  };
 }
 
 export function nextBestAction({ videos, pipeline, settings }) {

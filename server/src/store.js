@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
-import { AiJob, AppSecret, Event, PipelineItem, Session, Settings, SourceAccount, SourcePost, User, Video, YouTubeConnection } from './models.js';
+import { AiJob, AppSecret, Event, ManagementItem, PipelineItem, Session, Settings, SourceAccount, SourcePost, User, Video, YouTubeConnection } from './models.js';
 import { seedData } from './seed.js';
 
 const plain = doc => {
@@ -32,6 +32,7 @@ const seedFor = ownerId => {
   seed.sources = [];
   seed.sourcePosts = [];
   seed.aiJobs = [];
+  seed.managementItems = [];
   return seed;
 };
 
@@ -66,17 +67,6 @@ export class MemoryStore {
   async deleteVideo(ownerId, id) {
     const data = this.tenant(ownerId);
     data.videos = data.videos.filter(item => item.id !== id);
-  }
-  async savePipeline(ownerId, item) {
-    const data = this.tenant(ownerId);
-    const record = { ...structuredClone(item), ownerId };
-    const index = data.pipeline.findIndex(entry => entry.id === record.id);
-    if (index >= 0) data.pipeline[index] = record; else data.pipeline.push(record);
-    return structuredClone(record);
-  }
-  async deletePipeline(ownerId, id) {
-    const data = this.tenant(ownerId);
-    data.pipeline = data.pipeline.filter(item => item.id !== id);
   }
   async saveSettings(ownerId, settings) {
     const data = this.tenant(ownerId);
@@ -144,6 +134,20 @@ export class MemoryStore {
     const data = this.tenant(ownerId);
     data.aiJobs = (data.aiJobs || []).filter(item => item.id !== id);
   }
+  async listManagement(ownerId) {
+    return structuredClone(this.tenant(ownerId).managementItems || []);
+  }
+  async saveManagement(ownerId, item) {
+    const data = this.tenant(ownerId); data.managementItems = data.managementItems || [];
+    const record = { ...structuredClone(item), ownerId };
+    const index = data.managementItems.findIndex(entry => entry.id === record.id);
+    if (index >= 0) data.managementItems[index] = record; else data.managementItems.push(record);
+    return structuredClone(record);
+  }
+  async deleteManagement(ownerId, id) {
+    const data = this.tenant(ownerId);
+    data.managementItems = (data.managementItems || []).filter(item => item.id !== id);
+  }
   async replaceWorkspace(ownerId, workspace) {
     const data = this.tenant(ownerId);
     // Keep channel connection and secrets; a backup never replaces them.
@@ -155,6 +159,7 @@ export class MemoryStore {
       sources: structuredClone(workspace.sources),
       sourcePosts: structuredClone(workspace.sourcePosts),
       aiJobs: structuredClone(workspace.aiJobs),
+      managementItems: [],
       events: structuredClone(workspace.events)
     });
   }
@@ -242,12 +247,6 @@ export class MongoStore {
       { new: true, upsert: true, runValidators: true }));
   }
   async deleteVideo(ownerId, id) { await Video.deleteOne({ _id: id, ownerId }); }
-  async savePipeline(ownerId, item) {
-    const { id, ...data } = item;
-    return plain(await PipelineItem.findOneAndUpdate({ _id: id, ownerId }, { ...data, ownerId },
-      { new: true, upsert: true, runValidators: true }));
-  }
-  async deletePipeline(ownerId, id) { await PipelineItem.deleteOne({ _id: id, ownerId }); }
   async saveSettings(ownerId, settings) {
     const { id, ...data } = settings;
     return plain(await Settings.findByIdAndUpdate(`settings:${ownerId}`, { ...data, ownerId },
@@ -290,6 +289,15 @@ export class MongoStore {
       { new: true, upsert: true, runValidators: true }));
   }
   async deleteAiJob(ownerId, id) { await AiJob.deleteOne({ _id: id, ownerId }); }
+  async listManagement(ownerId) {
+    return (await ManagementItem.find({ ownerId }).sort({ createdAt: 1 })).map(plain);
+  }
+  async saveManagement(ownerId, item) {
+    const { id, ...data } = item;
+    return plain(await ManagementItem.findOneAndUpdate({ _id: id, ownerId }, { ...data, ownerId },
+      { new: true, upsert: true, runValidators: true }));
+  }
+  async deleteManagement(ownerId, id) { await ManagementItem.deleteOne({ _id: id, ownerId }); }
   async replaceWorkspace(ownerId, workspace) {
     const insert = async (Model, records) => {
       if (!records.length) return;
@@ -300,7 +308,8 @@ export class MongoStore {
     await Promise.all([
       Video.deleteMany({ ownerId }), PipelineItem.deleteMany({ ownerId }),
       Event.deleteMany({ ownerId }), SourceAccount.deleteMany({ ownerId }),
-      SourcePost.deleteMany({ ownerId }), AiJob.deleteMany({ ownerId })
+      SourcePost.deleteMany({ ownerId }), AiJob.deleteMany({ ownerId }),
+      ManagementItem.deleteMany({ ownerId })
     ]);
     const { id: _settingsId, ...settings } = workspace.settings;
     await Settings.findByIdAndUpdate(`settings:${ownerId}`, { ...settings, ownerId },
@@ -335,7 +344,8 @@ export class MongoStore {
       Video.deleteMany({ ownerId: id }), PipelineItem.deleteMany({ ownerId: id }),
       Settings.deleteMany({ ownerId: id }), Event.deleteMany({ ownerId: id }),
       YouTubeConnection.deleteMany({ ownerId: id }), AppSecret.deleteMany({ ownerId: id }),
-      SourceAccount.deleteMany({ ownerId: id }), SourcePost.deleteMany({ ownerId: id }), AiJob.deleteMany({ ownerId: id })
+      SourceAccount.deleteMany({ ownerId: id }), SourcePost.deleteMany({ ownerId: id }), AiJob.deleteMany({ ownerId: id }),
+      ManagementItem.deleteMany({ ownerId: id })
     ]);
   }
   async createSession(session) {
@@ -358,7 +368,7 @@ export async function createStore() {
   // Build indexes (unique reference/dayNumber/dedupeKey, session TTL) before
   // serving. Non-fatal: pre-existing duplicate data must not brick startup;
   // app-level checks still guard those paths and the warning stays visible.
-  const models = [AiJob, AppSecret, Event, PipelineItem, Session, Settings,
+  const models = [AiJob, AppSecret, Event, ManagementItem, PipelineItem, Session, Settings,
     SourceAccount, SourcePost, User, Video, YouTubeConnection];
   const results = await Promise.allSettled(models.map(model => model.init()));
   for (const result of results) {
