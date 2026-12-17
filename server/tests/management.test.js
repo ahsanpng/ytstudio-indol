@@ -382,7 +382,7 @@ test('AI without render worker waits at rendering', async () => {
     await json(base, '/api/management/run-now', auth, 'POST', {});
     const item = (await json(base, '/api/management/pipeline', auth).then(r => r.json())).items[0];
     assert.equal(item.stage, 'rendering');
-    assert.match(item.reason, /Waiting for render worker/);
+    assert.match(item.reason, /Add AI video key/);
     assert.equal(item.resumeStage, 'rendering');
     assert.equal(item.generatedSeo.generatedBy, 'openai');
     assert.equal(item.generatedSeo.title, AI_PACKAGE.title);

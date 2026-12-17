@@ -240,3 +240,38 @@ Cloudinary). Uploads use signed REST calls
 on media/video records. Fallback order: Cloudinary, then Vercel Blob
 (`BLOB_READ_WRITE_TOKEN`), else honest 501 `Storage not connected.`
 `GET /api/health` reports `system.storage` provider + configured booleans only.
+
+## New system: reference video, bulk schedule, Muse extension
+
+Three flows on top of the existing pipeline:
+
+1. **Reference video** — `POST /api/reference` `{url, publishAt}` or
+   `POST /api/reference/upload?filename=name.mp4&publishAt=now` (raw file).
+   The reference enters the management pipeline with a planned publish time;
+   AI recreates an original package, the video is generated, copyright/fact
+   gates run, then it schedules/posts.
+2. **Bulk schedule plan** — `POST /api/sources/:id/schedule-plan`
+   `{postIds?, perDay, startDate, times, timezone}`. Fetched account videos
+   (selected or all) get oldest-first slots; each recreates and posts at its
+   slot. `GET /api/queue` lists queue/schedule with stage and reason;
+   `POST /api/queue/run-now`, pause/resume, and retry drive it.
+3. **AI video generation** — provider key (`AI_VIDEO_API_KEY`, optional
+   `AI_VIDEO_BASE_URL`; settings `aiVideoProvider` runway/luma/kling/custom,
+   `aiVideoModel`) submits/polls generation and stores the file in
+   Cloudinary. **Without a provider key, jobs go to the Muse extension
+   queue** instead of waiting forever.
+
+### Muse extension queue (token auth)
+
+- Session: `GET /api/extension/status`, `POST /api/extension/token`
+  (token shown once, only its SHA-256 hash is stored),
+  `DELETE /api/extension/token` (revoke).
+- Extension/agent (`Authorization: Bearer ext_…`, separate from session):
+  `GET /api/extension/jobs?state=waiting`, `GET /api/extension/jobs/:id`,
+  `POST /api/extension/jobs/:id/claim`, `.../heartbeat`,
+  `POST .../submit` `{fileUrl, title?, description?, tags?}`,
+  `POST .../upload?filename=name.mp4` (raw file → Cloudinary),
+  `POST .../fail` `{error}`.
+- Job states: waiting → claimed → generating → done/failed. On submit the
+  pipeline continues automatically: copyright gate → schedule → post.
+- The Chrome MV3 extension lives in the frontend repo under `extension/`.

@@ -201,7 +201,7 @@ test('full auto: oldest-first queue, waiting blockers, fact-check held, new appe
     assert.equal(enabled.counts.queued, 2);
     assert.equal(enabled.nextVideo.externalId, 'vidold'); // oldest first
     assert.ok(enabled.blockers.some(b => /AI provider/.test(b)));
-    assert.ok(enabled.blockers.some(b => /Render worker/.test(b)));
+    assert.ok(enabled.blockers.some(b => /AI video key/.test(b)));
     assert.ok(enabled.blockers.some(b => /channel not connected/.test(b)));
 
     // No AI key: template draft labelled, job waits at ai_done.

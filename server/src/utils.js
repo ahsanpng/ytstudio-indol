@@ -35,7 +35,7 @@ export const DEFAULT_SETTINGS = {
   watcherEnabled: true, watcherCheckIntervalMinutes: 360, watcherMaxPostsPerCheck: 10,
   watcherAutoCreateDraft: true, watcherAutoApprove: false, watcherRequireFactCheck: true, watcherAutoGenerate: true,
   watcherVisualStyle: 'Stylized illustration, navy background, off-white shapes, one amber accent, no text in images',
-  aiProvider: 'template', aiModel: '', aiBaseUrl: '', aiTemperature: 0.7, aiMaxTokens: 1600,
+  aiProvider: 'template', aiModel: '', aiBaseUrl: '', aiVideoProvider: '', aiVideoModel: '', aiTemperature: 0.7, aiMaxTokens: 1600,
   renderProvider: 'manual', imageProvider: '', ttsProvider: '', voiceName: '',
   copyrightMaxAllowedRisk: 69, copyrightAutoApproveMaxRisk: 29,
   copyrightRequireManualReview: true, copyrightRequireLicenceNotes: true,

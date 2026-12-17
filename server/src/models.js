@@ -100,6 +100,7 @@ const sourceAccountSchema = new mongoose.Schema({
   includeKeywords: [String], excludeKeywords: [String],
   fullAuto: { type: Boolean, default: false },
   managementEnabled: { type: Boolean, default: false },
+  schedulePlan: mongoose.Schema.Types.Mixed,
   nextPageToken: String, uploadsPlaylistId: String, loadRoute: String,
   loadNote: String, hasMore: { type: Boolean, default: false }, lastLoadedAt: Date,
   lastCheckedAt: Date, nextCheckAt: Date, lastError: String, failureCount: { type: Number, default: 0 }
@@ -135,6 +136,8 @@ const managementItemSchema = new mongoose.Schema({
   download: mongoose.Schema.Types.Mixed,
   aiJobId: String, videoId: String,
   copyright: mongoose.Schema.Types.Mixed,
+  origin: { type: String, default: 'account' },
+  plannedPublishAt: Date, schedulePlan: mongoose.Schema.Types.Mixed,
   scheduledAt: Date, youtubeUrl: String
 }, { timestamps: true });
 const userSchema = new mongoose.Schema({

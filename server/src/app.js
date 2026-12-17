@@ -35,6 +35,9 @@ import { downloadWithYtdlp, runYtdlp, ytdlpStatus } from './ytdlp.js';
 import {
   MANAGEMENT_STAGES, adaptGeneratedSeo, backoffMs, extractSourceSeo, overviewCounts
 } from './management.js';
+import {
+  AI_VIDEO_SECRET_KEYS, aiVideoConfig, aiVideoWaitReason, planSlots, pollAiVideo, submitAiVideo
+} from './aivideo.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
 const now = () => new Date().toISOString();
@@ -168,7 +171,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
 
   // --- Write-only secrets, encrypted at rest ---
   const SECRET_KEYS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'MONGODB_URI',
-    'TOKEN_ENCRYPTION_KEY', ...CLOUDINARY_KEYS, 'BLOB_READ_WRITE_TOKEN', 'CRON_SECRET', ...WATCHER_SECRET_KEYS];
+    'TOKEN_ENCRYPTION_KEY', ...CLOUDINARY_KEYS, 'BLOB_READ_WRITE_TOKEN', 'CRON_SECRET', ...WATCHER_SECRET_KEYS, ...AI_VIDEO_SECRET_KEYS];
   const bootstrapKey = () => env.SECRET_MASTER_KEY || env.TOKEN_ENCRYPTION_KEY || '';
   const ephemeralKey = crypto.randomBytes(32).toString('base64');
   const secretMasterKey = () => bootstrapKey() || ephemeralKey;
@@ -234,6 +237,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
         meta: Boolean(resolved.META_ACCESS_TOKEN),
         tiktok: Boolean(resolved.TIKTOK_ACCESS_TOKEN),
         ai: Boolean(resolved.AI_API_KEY),
+        aiVideo: Boolean(resolved.AI_VIDEO_API_KEY),
         renderWorker: Boolean(resolved.RENDER_WORKER_URL),
         copyrightProvider: Boolean(resolved.COPYRIGHT_PROVIDER_URL),
         env: Object.fromEntries(WATCHER_SECRET_KEYS.map(key => [key, Boolean(resolved[key])]))
@@ -255,6 +259,25 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   app.use('/api', async (req, res, next) => {
     try {
       const publicPaths = ['/health', '/auth/signup', '/auth/login', '/youtube/callback', '/cron/auto-check', '/render/callback'];
+      // Chrome extension / Muse agent: token auth, separate from session.
+      if (req.path.startsWith('/extension/jobs')) {
+        const extToken = req.headers.authorization?.replace(/^Bearer\s+/i, '') ||
+          String(req.headers['x-extension-token'] || '');
+        if (!extToken) return res.status(401).json({ ok: false, error: 'Extension token required.' });
+        const extHash = crypto.createHash('sha256').update(extToken).digest('hex');
+        for (const ownerId of await baseStore.listOwnerIds()) {
+          const record = await baseStore.getSecret(ownerId, 'EXTENSION_TOKEN_HASH');
+          const stored = record?.encryptedValue || '';
+          if (stored && stored.length === extHash.length &&
+              crypto.timingSafeEqual(Buffer.from(stored), Buffer.from(extHash))) {
+            req.user = await baseStore.findUserById(ownerId);
+            if (req.user) { req.store = scopedStore(ownerId); req.extensionAuth = true; }
+            break;
+          }
+        }
+        if (!req.user) return res.status(401).json({ ok: false, error: 'Extension token is invalid or revoked.' });
+        return next();
+      }
       const token = req.headers.authorization?.replace(/^Bearer\s+/i, '') || readCookie(req).ytstudio_session;
       if (token) {
         const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -630,7 +653,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       const ok = /^[a-f0-9]{64}$/i.test(clean) || Buffer.from(clean, 'base64').length === 32;
       if (!ok) throw new Error('Encryption key must be 32 bytes: 64 hex characters or base64 from the generator.');
     }
-    if (key === 'RENDER_WORKER_URL' || key === 'COPYRIGHT_PROVIDER_URL') {
+    if (key === 'RENDER_WORKER_URL' || key === 'COPYRIGHT_PROVIDER_URL' || key === 'AI_VIDEO_BASE_URL') {
       let url;
       try { url = new URL(clean); } catch { throw new Error('Provider URL is invalid.'); }
       if (url.protocol !== 'https:' && !/^(localhost|127\.0\.0\.1)$/.test(url.hostname)) {
@@ -740,6 +763,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (key === 'COPYRIGHT_PROVIDER_URL') return res.json({ ok: true, result: 'Copyright provider URL format looks correct. It is verified on the next copyright check.' });
     if (key === 'COPYRIGHT_PROVIDER_API_KEY') return res.json({ ok: true, result: 'Copyright provider API key is present and will be sent as a Bearer token.' });
     if (key === 'AI_API_KEY') return res.json({ ok: true, result: 'AI API key is present. It is verified on first AI generation.' });
+    if (key === 'AI_VIDEO_API_KEY') return res.json({ ok: true, result: 'AI video key is present. It is verified on first video generation.' });
+    if (key === 'AI_VIDEO_BASE_URL') return res.json({ ok: true, result: 'AI video base URL format looks correct.' });
     if (key.startsWith('META_')) return res.json({ ok: true, result: 'Meta value is present. It is verified on first Facebook/Instagram check.' });
     if (key.startsWith('TIKTOK_')) return res.json({ ok: true, result: 'TikTok value is present. It is verified on first authorized account check.' });
     if (key === 'YOUTUBE_API_KEY') return res.json({ ok: true, result: 'YouTube API key is present. It is verified on first channel check.' });
@@ -1221,8 +1246,11 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     }
     await transitionJob(req, job, 'render_queued',
       `Copyright risk ${report.score}/100 (${report.level}). Waiting for a render worker or manual rendered file.`);
+    const aiVideoJob = await runAiVideoForJob(req, job, post, source);
+    if (aiVideoJob) return aiVideoJob;
     if (resolved.RENDER_WORKER_URL) return sendJobToRender(req, job, post, source);
-    job.renderDetail = 'No render worker configured. Add RENDER_WORKER_URL and RENDER_WORKER_SECRET in Setup, or attach a rendered MP4 URL manually. Vercel serverless is not a long-running ffmpeg/AI video renderer.';
+    job.generation = { state: 'waiting', queuedAt: job.generation?.queuedAt || now() };
+    job.renderDetail = 'Waiting for Muse extension to generate the video. Add AI video key in Setup, or connect the extension.';
     await req.store.saveAiJob(job);
     return job;
   };
@@ -1244,6 +1272,57 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       await transitionJob(req, job, 'failed', error.message);
       throw error;
     }
+  };
+  // AI video provider: submit once, poll until the file is ready, store it
+  // in Cloudinary when connected. Returns null when not configured.
+  const runAiVideoForJob = async (req, job, post, source) => {
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const { resolved } = await resolveEnv(req.user.id);
+    if (!aiVideoConfig(settings, resolved).configured) return null;
+    if (!job.package) throw new Error('Generate the package before AI video generation.');
+    let result;
+    if (job.aiVideo?.externalId && job.aiVideo.status !== 'failed') {
+      result = await pollAiVideo({ settings, resolved, externalId: job.aiVideo.externalId, fetchImpl });
+    } else {
+      result = await submitAiVideo({
+        settings, resolved, pack: job.package,
+        sourceSeo: extractSourceSeo(post || {}), fetchImpl
+      });
+    }
+    job.aiVideo = {
+      provider: result.provider, externalId: result.externalId,
+      status: result.status, detail: result.detail, updatedAt: now()
+    };
+    job.renderDetail = result.detail;
+    if (result.status === 'failed') {
+      job.error = result.detail;
+      await transitionJob(req, job, 'failed', result.detail);
+      return job;
+    }
+    if (result.status !== 'completed' || !result.videoUrl) {
+      job.error = null;
+      await transitionJob(req, job, 'rendering', result.detail);
+      return job;
+    }
+    let fileUrl = result.videoUrl;
+    if (storageStatus(resolved).configured) {
+      try {
+        const media = await downloadMediaBuffer(result.videoUrl, fetchImpl);
+        const stored = await storeBuffer(
+          { buffer: media.buffer, fileName: media.fileName, contentType: media.contentType, userId: req.user.id },
+          resolved, fetchImpl);
+        if (stored) fileUrl = stored.url;
+      } catch { /* Provider URL still works for upload; keep it. */ }
+    }
+    return finishRenderedJob(req, job, post, source, fileUrl,
+      `AI video generated with ${result.provider}.`,
+      {
+        visuals: `Original AI-generated video from ${result.provider}; no source footage reused.`,
+        music: `Generated inside the ${result.provider} AI video; provider terms apply.`,
+        voice: `Generated inside the ${result.provider} AI video; provider terms apply.`,
+        fonts: 'No external fonts used.'
+      });
   };
   const ingestPosts = async (req, source, posts, { manual = false, createJobs = true } = {}) => {
     const data = await req.store.dashboard();
@@ -1372,8 +1451,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (!resolved.AI_API_KEY || !settings.aiProvider || settings.aiProvider === 'template' || !settings.aiModel) {
       blockers.push('AI provider not configured: add AI_API_KEY and choose provider/model. Template drafts wait, never auto-post.');
     }
-    if (!resolved.RENDER_WORKER_URL) {
-      blockers.push('Render worker not configured: add RENDER_WORKER_URL and RENDER_WORKER_SECRET. Jobs wait at ai_done.');
+    if (!resolved.RENDER_WORKER_URL && !aiVideoConfig(settings, resolved).configured) {
+      blockers.push('Add AI video key in Setup, or a render worker. Jobs wait.');
     }
     if (!connection || connection.status === 'needs_reconnect') {
       blockers.push('YouTube channel not connected: connect it once in Setup. Jobs wait before scheduling.');
@@ -1493,12 +1572,26 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       return { post, state: 'held', reason: post.processingReason };
     }
     if (!job.renderedFileUrl) {
-      if (!resolved.RENDER_WORKER_URL) {
-        const reason = 'Waiting for render worker: add RENDER_WORKER_URL and RENDER_WORKER_SECRET, or attach a rendered MP4 to the job.';
+      if (!resolved.RENDER_WORKER_URL && !aiVideoConfig(settings, resolved).configured) {
+        job.generation = { state: 'waiting', queuedAt: job.generation?.queuedAt || now() };
+        await req.store.saveAiJob(job);
+        const reason = 'Waiting for Muse extension to generate the video. Add AI video key in Setup, or connect the extension.';
         await setPostState(req, post, 'ai_done', reason);
         return { post, state: 'ai_done', reason, waiting: true };
       }
       try {
+        if (aiVideoConfig(settings, resolved).configured) {
+          job = await runAiVideoForJob(req, job, post, source);
+          if (job.stage === 'failed') {
+            await setPostState(req, post, 'failed', job.error || 'AI video failed.');
+            return { post, state: 'failed', reason: post.processingReason };
+          }
+          if (!job.renderedFileUrl) {
+            const reason = job.renderDetail || 'AI video is generating.';
+            await setPostState(req, post, 'ai_done', reason);
+            return { post, state: 'ai_done', reason, waiting: true };
+          }
+        } else {
         if (job.externalRenderId) {
           const polled = await pollRender(job, resolved, fetchImpl);
           job.renderDetail = polled.detail;
@@ -1519,6 +1612,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
           }
         } else {
           job = await sendJobToRender(req, job, post, source);
+        }
         }
       } catch (error) {
         await setPostState(req, post, 'failed', `Render failed: ${error.message}`);
@@ -1847,23 +1941,46 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       }
       item.generatedSeo = adaptGeneratedSeo(item.sourceSeo, job.package);
       await req.store.saveManagement(item);
-      if (!aiConfigured || job.package.generatedBy === 'template') {
+      const extensionConnected = Boolean(await req.store.getSecret('EXTENSION_TOKEN_HASH'));
+      if ((!aiConfigured || job.package.generatedBy === 'template') && !extensionConnected) {
         item.resumeStage = 'ai_recreating';
         await setManagementStage(req, item, 'ai_recreating',
           'Waiting for AI provider: template draft only (not AI-generated). Add AI_API_KEY and choose provider/model; adapted SEO is ready and this item will recreate automatically.', true);
         return item;
       }
       await setManagementStage(req, item, 'ai_recreating',
-        `Original AI package recreated with ${job.package.generatedBy}; SEO adapted in original wording.`);
+        job.package.generatedBy === 'template'
+          ? 'Script package ready. Muse extension will generate the new video.'
+          : `Original AI package recreated with ${job.package.generatedBy}; SEO adapted in original wording.`);
       // 4) Render worker renders the recreated package.
       attemptedStage = 'rendering';
       if (!job.renderedFileUrl) {
-        if (!resolved.RENDER_WORKER_URL) {
+        if (!resolved.RENDER_WORKER_URL && !aiVideoConfig(settings, resolved).configured) {
           item.resumeStage = 'rendering';
+          job.generation = job.generation?.state === 'done' ? job.generation
+            : { state: 'waiting', queuedAt: job.generation?.queuedAt || now() };
+          await req.store.saveAiJob(job);
           await setManagementStage(req, item, 'rendering',
-            'Waiting for render worker: add RENDER_WORKER_URL and RENDER_WORKER_SECRET, or attach a rendered MP4 to the AI job.', true);
+            'Waiting for Muse extension to generate the video. Add AI video key in Setup, or connect the extension.', true);
           return item;
         }
+        if (aiVideoConfig(settings, resolved).configured) {
+          await setManagementStage(req, item, 'rendering', 'AI video is generating.');
+          const safeSourceAi = source ? { ...source, autoApprove: false } : null;
+          job = await runAiVideoForJob(req, job, post, safeSourceAi);
+          item.aiJobId = job.id;
+          if (job.stage === 'failed') throw new Error(job.error || 'AI video generation failed.');
+          const freshAi = await req.store.dashboard();
+          job = (freshAi.aiJobs || []).find(entry => entry.id === job.id) || job;
+          video = managementVideoFor(freshAi, item, job);
+          if (video && await syncManagementFromVideo(req, item, post, video, { skipFailed: true })) return item;
+          if (!job.renderedFileUrl) {
+            item.resumeStage = 'rendering';
+            await setManagementStage(req, item, 'rendering',
+              job.renderDetail || 'AI video is generating.', true);
+            return item;
+          }
+        } else {
         // Management schedules through its own gates; never let the render
         // finish path auto-approve around them.
         const safeSource = source ? { ...source, autoApprove: false } : null;
@@ -1902,8 +2019,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
             `Waiting for render worker: ${job.renderDetail || 'no rendered file returned yet.'}`, true);
           return item;
         }
+        }
       }
-      await setManagementStage(req, item, 'rendering', 'Rendered MP4 is ready.');
+      await setManagementStage(req, item, 'rendering', 'New AI video is ready.');
       // 5) Copyright + fact-check gates. High/blocked/fact holds the item.
       attemptedStage = 'copyright_check';
       await setManagementStage(req, item, 'copyright_check', 'Running copyright and fact-check gates.');
@@ -1952,11 +2070,13 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       }
       const fresh = await req.store.dashboard();
       const approved = await approveVideo(req, { ...video }, fresh, false);
-      const slot = assignSlots(fresh.videos.filter(entry => entry.id !== approved.id), 1, {
-        dailyTime: settings.dailyTime, postsPerDay: settings.postsPerDay || 1,
-        spacingHours: settings.spacingHours || 4, timezone: settings.timezone || 'Asia/Karachi',
-        skipWeekdays: settings.skipWeekdays || [], startDate: settings.scheduleStartDate || ''
-      })[0];
+      const slot = item.plannedPublishAt
+        ? new Date(Math.max(new Date(item.plannedPublishAt).getTime(), Date.now() + 60 * 1000)).toISOString()
+        : assignSlots(fresh.videos.filter(entry => entry.id !== approved.id), 1, {
+          dailyTime: settings.dailyTime, postsPerDay: settings.postsPerDay || 1,
+          spacingHours: settings.spacingHours || 4, timezone: settings.timezone || 'Asia/Karachi',
+          skipWeekdays: settings.skipWeekdays || [], startDate: settings.scheduleStartDate || ''
+        })[0];
       Object.assign(video, approved, { status: 'scheduled', privacy: 'private', publishAt: slot });
       video.reference = videoReference(video);
       await req.store.saveVideo(video);
@@ -2154,6 +2274,344 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       ? `Management is on for this account. ${queued} video${queued === 1 ? '' : 's'} in the pipeline, oldest first; the system downloads, extracts SEO, recreates with AI, renders, checks copyright, schedules, and uploads by itself.`
       : 'Management is off for this account. Pipeline items are kept; nothing will advance for it.';
     res.json({ ok: true, source, queued, created, message });
+  }));
+
+  // --- New system: reference video, bulk schedule plan, queue ---
+  const ensureManagementItem = async (req, post, { origin = 'account', plannedPublishAt = null, download = null } = {}) => {
+    const existing = (await req.store.listManagement()).find(item => item.sourcePostId === post.id);
+    if (existing) {
+      if (plannedPublishAt) existing.plannedPublishAt = plannedPublishAt;
+      if (download && existing.download?.status !== 'stored') existing.download = download;
+      existing.updatedAt = now();
+      await req.store.saveManagement(existing);
+      return existing;
+    }
+    const item = {
+      id: id('management'), ownerId: req.user.id,
+      sourceId: post.sourceId || null, sourcePostId: post.id, platform: post.platform,
+      stage: 'loaded', reason: '', resumeStage: '', retryCount: 0, nextRetryAt: null,
+      history: [{ stage: 'loaded', detail: origin === 'reference'
+        ? 'Reference video received. AI will make a new original video.'
+        : 'Queued oldest-first.', at: now() }],
+      sourceSeo: extractSourceSeo(post),
+      generatedSeo: { title: '', description: '', tags: [], hashtags: [], pinnedComment: '', generatedBy: '' },
+      download: download || { status: 'pending', url: '', publicId: '', storage: '', size: 0, note: '' },
+      aiJobId: post.aiJobId || null, videoId: null,
+      copyright: { score: null, level: '' },
+      origin, plannedPublishAt, schedulePlan: null,
+      scheduledAt: null, youtubeUrl: '',
+      createdAt: now(), updatedAt: now()
+    };
+    await req.store.saveManagement(item);
+    return item;
+  };
+  const parsePublishAt = value => {
+    if (!value || value === 'now') return new Date(Date.now() + 60 * 1000).toISOString();
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw fail('Publish time is invalid.', 400);
+    return date.toISOString();
+  };
+  // Flow 1: reference link -> new AI video -> gates -> post/schedule.
+  app.post('/api/reference', route(async (req, res) => {
+    const url = String(req.body.url || req.body.link || '').trim();
+    if (!url) throw fail('Paste a reference video link.', 400);
+    const { resolved } = await resolveEnv(req.user.id);
+    const fetched = await fetchManualPost(url, resolved, fetchImpl, null);
+    if (req.body.title) fetched.post.title = String(req.body.title).slice(0, 300);
+    const ingest = await ingestPosts(req, null, [fetched.post], { createJobs: false });
+    const data = await req.store.dashboard();
+    const post = ingest.saved[0] ||
+      (data.sourcePosts || []).find(entry =>
+        entry.dedupeKey === postDedupeKey(req.user.id, fetched.post));
+    if (!post) throw fail('Reference video could not be loaded.', 400);
+    const item = await ensureManagementItem(req, post, {
+      origin: 'reference', plannedPublishAt: parsePublishAt(req.body.publishAt)
+    });
+    const advanced = await advanceManagementItem(req, item);
+    res.status(201).json({ ok: true, post, item: advanced, note: advanced.reason || 'Reference video is in the queue.' });
+  }));
+  // Flow 1 (upload): reference file -> stored -> new AI video -> post.
+  app.post('/api/reference/upload', rawMediaBody, route(async (req, res) => {
+    let headerName = '';
+    try { headerName = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { headerName = ''; }
+    const fileName = String(req.query.filename || headerName || '').split(/[\\/]/).pop().trim();
+    if (!/\.(mp4|mov|webm)$/i.test(fileName)) throw fail('Use an MP4, MOV, or WebM file.', 400);
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    if (!buffer.length) throw fail('No file data received.', 400);
+    if (buffer.length > 256 * 1024 * 1024) throw fail('Video file is too large (256 MB limit).', 413);
+    const { resolved } = await resolveEnv(req.user.id);
+    const extension = fileName.split('.').pop().toLowerCase();
+    const contentType = { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm' }[extension];
+    const stored = await storeBuffer(
+      { buffer, fileName: fileName.replace(/[^a-zA-Z0-9._-]+/g, '-'), contentType, userId: req.user.id },
+      resolved, fetchImpl);
+    if (!stored) {
+      return res.status(501).json({ ok: false, code: 'STORAGE_NOT_CONFIGURED', error: 'Storage not connected.' });
+    }
+    const title = String(req.query.title || fileName.replace(/\.[^.]+$/, '')).slice(0, 300);
+    const post = {
+      id: id('post'), ownerId: req.user.id, sourceId: null, platform: 'upload',
+      externalId: stored.publicId || fileName, dedupeKey: postDedupeKey(req.user.id,
+        { platform: 'upload', externalId: `${stored.url}|${Date.now()}` }),
+      url: stored.url, title, caption: title, description: '', author: '',
+      publishedAt: now(), thumbnailUrl: '', mediaUrl: stored.url,
+      metrics: {}, raw: {}, fetchedAt: now(), status: 'loaded',
+      processingState: 'loaded', processingReason: ''
+    };
+    await req.store.saveSourcePost(post);
+    const item = await ensureManagementItem(req, post, {
+      origin: 'reference', plannedPublishAt: parsePublishAt(req.query.publishAt),
+      download: {
+        status: 'stored', url: stored.url, publicId: stored.publicId || '',
+        storage: stored.storage, size: buffer.length,
+        note: 'Reference file stored. AI makes a new original video; this file is never posted as-is.'
+      }
+    });
+    const advanced = await advanceManagementItem(req, item);
+    return res.status(201).json({ ok: true, post, item: advanced, note: advanced.reason || 'Reference video is in the queue.' });
+  }));
+  // Flow 2: bulk schedule plan for fetched account videos, oldest-first.
+  app.post('/api/sources/:id/schedule-plan', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const selectedIds = Array.isArray(req.body.postIds) ? req.body.postIds.map(String) : [];
+    let posts = oldestFirst((data.sourcePosts || []).filter(post => post.sourceId === source.id));
+    if (selectedIds.length) posts = posts.filter(post => selectedIds.includes(post.id));
+    if (!posts.length) throw fail('No videos selected. Fetch the account first.', 400);
+    const perDay = Math.max(1, Math.min(10, Math.round(Number(req.body.perDay) || 1)));
+    const times = Array.isArray(req.body.times) ? req.body.times : [req.body.time || settings.dailyTime || '19:00'];
+    const timezone = String(req.body.timezone || settings.timezone || 'Asia/Karachi');
+    const slots = planSlots({
+      count: posts.length, startDate: req.body.startDate, perDay, times, timezone
+    });
+    source.managementEnabled = true;
+    source.schedulePlan = {
+      perDay, times, timezone, startDate: req.body.startDate || '',
+      total: posts.length, createdAt: now()
+    };
+    source.updatedAt = now();
+    await req.store.saveSource(source);
+    let planned = 0;
+    for (const [index, post] of posts.entries()) {
+      const item = await ensureManagementItem(req, post, {
+        origin: 'account', plannedPublishAt: slots[index]
+      });
+      item.schedulePlan = source.schedulePlan;
+      await req.store.saveManagement(item);
+      planned += 1;
+    }
+    await event(req, null, 'schedule_plan_created',
+      `${source.platform} ${source.handle || source.accountId}: ${planned} videos, ${perDay}/day.`);
+    let summary = null;
+    if (req.body.runNow !== false) {
+      summary = await runManagement(req, { maxItems: Math.min(perDay, 5) });
+    }
+    res.status(201).json({
+      ok: true, planned, perDay, timezone,
+      firstSlot: slots[0], lastSlot: slots[slots.length - 1],
+      slots: slots.slice(0, 20), summary,
+      note: `${planned} videos planned, ${perDay} per day, oldest first.`
+    });
+  }));
+  // Flow 3: queue / schedule list.
+  app.get('/api/queue', route(async (req, res) => {
+    const sync = await syncManagementItems(req);
+    await syncManagementVideoStates(req, sync.items);
+    const items = oldestManagementFirst(await req.store.listManagement());
+    const data = await req.store.dashboard();
+    const postsById = new Map((data.sourcePosts || []).map(post => [post.id, post]));
+    const queue = items.map(item => {
+      const post = postsById.get(item.sourcePostId) || {};
+      return {
+        ...item,
+        thumbnailUrl: post.thumbnailUrl || '',
+        sourceTitle: post.title || item.sourceSeo?.title || '',
+        sourceUrl: post.url || item.sourceSeo?.url || ''
+      };
+    }).sort((a, b) =>
+      String(a.scheduledAt || a.plannedPublishAt || '9999').localeCompare(
+        String(b.scheduledAt || b.plannedPublishAt || '9999')));
+    res.json({
+      ok: true, items: queue, total: queue.length,
+      counts: overviewCounts(items),
+      paused: Boolean(data.settings.managementPaused || data.settings.automationPaused)
+    });
+  }));
+  app.post('/api/queue/run-now', route(async (req, res) => {
+    const summary = await runManagement(req, { maxItems: req.body?.maxItems });
+    res.json({ ok: true, summary });
+  }));
+
+  // --- Muse extension generation queue ---
+  // Muse (via the Chrome extension) generates the new video. Jobs wait
+  // here with reference + SEO + script package; submit continues the
+  // pipeline to copyright gate, schedule, and post automatically.
+  const generationJobs = async req => {
+    const data = await req.store.dashboard();
+    const items = await req.store.listManagement();
+    const postsById = new Map((data.sourcePosts || []).map(post => [post.id, post]));
+    return (data.aiJobs || [])
+      .filter(job => job.package && !job.renderedFileUrl &&
+        ['waiting', 'claimed', 'generating', 'failed'].includes(job.generation?.state || 'waiting') &&
+        ['render_queued', 'rendering', 'voice_ready', 'failed'].includes(job.stage))
+      .map(job => {
+        const post = postsById.get(job.sourcePostId) || {};
+        const item = items.find(entry => entry.aiJobId === job.id || entry.sourcePostId === job.sourcePostId) || null;
+        return {
+          id: job.id, state: job.generation?.state || 'waiting',
+          claimedBy: job.generation?.claimedBy || '', claimedAt: job.generation?.claimedAt || null,
+          queuedAt: job.generation?.queuedAt || job.createdAt,
+          reference: {
+            title: post.title || '', url: post.url || '', thumbnailUrl: post.thumbnailUrl || '',
+            mediaUrl: post.mediaUrl || '', platform: post.platform || '',
+            downloadUrl: item?.download?.status === 'stored' ? item.download.url : ''
+          },
+          sourceSeo: item?.sourceSeo || extractSourceSeo(post),
+          generatedSeo: item?.generatedSeo || null,
+          package: job.package,
+          plannedPublishAt: item?.plannedPublishAt || null,
+          managementItemId: item?.id || null
+        };
+      })
+      .sort((a, b) => String(a.queuedAt).localeCompare(String(b.queuedAt)));
+  };
+  app.get('/api/extension/status', route(async (req, res) => {
+    const record = await req.store.getSecret('EXTENSION_TOKEN_HASH');
+    const jobs = await generationJobs(req);
+    res.json({
+      ok: true, connected: Boolean(record),
+      createdAt: record?.updatedAt || null,
+      pending: jobs.filter(job => job.state === 'waiting').length,
+      jobs: jobs.length
+    });
+  }));
+  app.post('/api/extension/token', route(async (req, res) => {
+    const token = `ext_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    // Only the hash is stored; the token is shown once.
+    await req.store.saveSecret({
+      id: `${req.user.id}:EXTENSION_TOKEN_HASH`, key: 'EXTENSION_TOKEN_HASH',
+      encryptedValue: tokenHash, maskedLast4: token.slice(-4), updatedAt: now()
+    });
+    await event(req, null, 'extension_token_created', 'Extension token created (value hidden).');
+    res.status(201).json({ ok: true, token, note: 'Copy this token now. It will not be shown again.' });
+  }));
+  app.delete('/api/extension/token', route(async (req, res) => {
+    await req.store.deleteSecret('EXTENSION_TOKEN_HASH');
+    await event(req, null, 'extension_token_revoked', 'Extension token revoked.');
+    res.json({ ok: true, connected: false });
+  }));
+  app.get('/api/extension/jobs', route(async (req, res) => {
+    let jobs = await generationJobs(req);
+    const state = String(req.query.state || '');
+    if (state) jobs = jobs.filter(job => job.state === state);
+    res.json({ ok: true, jobs, total: jobs.length });
+  }));
+  app.get('/api/extension/jobs/:id', route(async (req, res) => {
+    const job = (await generationJobs(req)).find(entry => entry.id === req.params.id);
+    if (!job) throw fail('Generation job not found.', 404);
+    res.json({ ok: true, job });
+  }));
+  const findGenerationJob = async (req, jobId) => {
+    const { job, post, source } = await findJob(req, jobId);
+    if (!job.package || job.renderedFileUrl) throw fail('Generation job not found.', 404);
+    return { job, post, source };
+  };
+  app.post('/api/extension/jobs/:id/claim', route(async (req, res) => {
+    const { job } = await findGenerationJob(req, req.params.id);
+    const worker = String(req.body.worker || 'muse-extension').slice(0, 80);
+    const claimedAt = job.generation?.claimedAt ? new Date(job.generation.claimedAt).getTime() : 0;
+    const stale = Date.now() - claimedAt > 30 * 60 * 1000;
+    if (['claimed', 'generating'].includes(job.generation?.state) &&
+        job.generation.claimedBy !== worker && !stale) {
+      throw fail('Job already claimed.', 409);
+    }
+    job.generation = { ...(job.generation || {}), state: 'claimed', claimedBy: worker, claimedAt: now() };
+    await transitionJob(req, job, 'rendering', `Claimed by ${worker} for AI generation.`);
+    const detail = (await generationJobs(req)).find(entry => entry.id === job.id);
+    res.json({ ok: true, job: detail });
+  }));
+  app.post('/api/extension/jobs/:id/heartbeat', route(async (req, res) => {
+    const { job } = await findGenerationJob(req, req.params.id);
+    job.generation = { ...(job.generation || {}), state: 'generating', claimedAt: now() };
+    await req.store.saveAiJob(job);
+    res.json({ ok: true, state: 'generating' });
+  }));
+  const submitGeneratedVideo = async (req, job, post, source, fileUrl, metadata = {}) => {
+    if (metadata.title) job.package.title = String(metadata.title).slice(0, 100);
+    if (metadata.description) job.package.description = String(metadata.description).slice(0, 5000);
+    if (Array.isArray(metadata.tags) && metadata.tags.length) {
+      job.package.tags = metadata.tags.map(String).slice(0, 15);
+    }
+    job.generation = { ...(job.generation || {}), state: 'done', submittedAt: now() };
+    const safeSource = source ? { ...source, autoApprove: false } : null;
+    const finished = await finishRenderedJob(req, job, post, safeSource, fileUrl,
+      'New video generated by Muse extension.',
+      {
+        visuals: 'Original AI-generated video by Muse; no source footage reused.',
+        music: 'Generated with the video; provider terms apply.',
+        voice: 'Generated with the video; provider terms apply.',
+        fonts: 'No external fonts used.'
+      });
+    // Continue automatically: copyright gate -> schedule -> post at slot.
+    const item = (await req.store.listManagement())
+      .find(entry => entry.aiJobId === job.id || entry.sourcePostId === job.sourcePostId);
+    let advanced = null;
+    if (item && item.stage !== 'uploaded') {
+      if (['held', 'failed'].includes(item.stage)) item.stage = 'rendering';
+      item.nextRetryAt = null;
+      await req.store.saveManagement(item);
+      advanced = await advanceManagementItem(req, item);
+    }
+    return { job: finished, item: advanced };
+  };
+  app.post('/api/extension/jobs/:id/submit', route(async (req, res) => {
+    const { job, post, source } = await findGenerationJob(req, req.params.id);
+    const fileUrl = String(req.body.fileUrl || req.body.url || '').trim();
+    let url;
+    try { url = new URL(fileUrl); } catch { throw fail('Generated video URL is invalid.', 400); }
+    if (url.protocol !== 'https:') throw fail('Generated video URL must use HTTPS.', 400);
+    const result = await submitGeneratedVideo(req, job, post, source, fileUrl, req.body);
+    res.json({ ok: true, ...result, note: result.item?.reason || 'Video received. Pipeline continues.' });
+  }));
+  app.post('/api/extension/jobs/:id/upload', rawMediaBody, route(async (req, res) => {
+    const { job, post, source } = await findGenerationJob(req, req.params.id);
+    const fileName = String(req.query.filename || 'generated.mp4').split(/[\\/]/).pop().trim();
+    if (!/\.(mp4|mov|webm)$/i.test(fileName)) throw fail('Use an MP4, MOV, or WebM file.', 400);
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    if (!buffer.length) throw fail('No file data received.', 400);
+    if (buffer.length > 256 * 1024 * 1024) throw fail('Video file is too large (256 MB limit).', 413);
+    const { resolved } = await resolveEnv(req.user.id);
+    const extension = fileName.split('.').pop().toLowerCase();
+    const contentType = { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm' }[extension];
+    const stored = await storeBuffer(
+      { buffer, fileName: fileName.replace(/[^a-zA-Z0-9._-]+/g, '-'), contentType, userId: req.user.id },
+      resolved, fetchImpl);
+    if (!stored) {
+      return res.status(501).json({ ok: false, code: 'STORAGE_NOT_CONFIGURED', error: 'Storage not connected.' });
+    }
+    const result = await submitGeneratedVideo(req, job, post, source, stored.url, {
+      title: req.query.title, description: req.query.description
+    });
+    return res.json({ ok: true, fileUrl: stored.url, ...result, note: result.item?.reason || 'Video received. Pipeline continues.' });
+  }));
+  app.post('/api/extension/jobs/:id/fail', route(async (req, res) => {
+    const { job, post } = await findGenerationJob(req, req.params.id);
+    const error = String(req.body.error || 'Generation failed.').slice(0, 300);
+    job.generation = { ...(job.generation || {}), state: 'failed', error, failedAt: now() };
+    job.error = error;
+    await transitionJob(req, job, 'failed', error);
+    const item = (await req.store.listManagement())
+      .find(entry => entry.aiJobId === job.id || entry.sourcePostId === job.sourcePostId);
+    if (item) {
+      item.retryCount = Number(item.retryCount || 0) + 1;
+      item.resumeStage = 'rendering';
+      item.nextRetryAt = new Date(Date.now() + backoffMs(item.retryCount)).toISOString();
+      await setManagementStage(req, item, 'failed', error);
+      if (post) await setPostState(req, post, 'failed', error);
+    }
+    res.json({ ok: true, state: 'failed' });
   }));
 
   app.get('/api/watcher', route(async (req, res) => {
@@ -2468,10 +2926,16 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   }));
   app.post('/api/ai-jobs/:id/render', route(async (req, res) => {
     const { job, post, source } = await findJob(req, req.params.id);
-    res.json({ ok: true, job: await sendJobToRender(req, job, post, source) });
+    const aiVideoJob = await runAiVideoForJob(req, job, post, source);
+    if (aiVideoJob) return res.json({ ok: true, job: aiVideoJob });
+    return res.json({ ok: true, job: await sendJobToRender(req, job, post, source) });
   }));
   app.post('/api/ai-jobs/:id/poll-render', route(async (req, res) => {
     const { job, post, source } = await findJob(req, req.params.id);
+    if (job.aiVideo?.externalId && !job.renderedFileUrl) {
+      const aiVideoJob = await runAiVideoForJob(req, job, post, source);
+      if (aiVideoJob) return res.json({ ok: true, job: aiVideoJob });
+    }
     const { resolved } = await resolveEnv(req.user.id);
     const result = await pollRender(job, resolved, fetchImpl);
     job.renderDetail = result.detail;
@@ -3147,7 +3611,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     'watcherEnabled', 'watcherCheckIntervalMinutes', 'watcherMaxPostsPerCheck',
     'watcherAutoCreateDraft', 'watcherAutoApprove', 'watcherRequireFactCheck',
     'watcherAutoGenerate', 'watcherVisualStyle', 'aiProvider', 'aiModel', 'aiBaseUrl',
-    'aiTemperature', 'aiMaxTokens', 'renderProvider', 'imageProvider', 'ttsProvider', 'voiceName',
+    'aiTemperature', 'aiMaxTokens', 'aiVideoProvider', 'aiVideoModel', 'renderProvider', 'imageProvider', 'ttsProvider', 'voiceName',
     'copyrightMaxAllowedRisk', 'copyrightAutoApproveMaxRisk', 'copyrightRequireManualReview',
     'copyrightRequireLicenceNotes', 'copyrightRequireAttribution', 'copyrightRequireDisclosure'
   ];
@@ -3171,6 +3635,11 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     if (!['template', 'openai', 'gemini', 'custom'].includes(settings.aiProvider)) {
       throw new Error('AI provider must be template, OpenAI, Gemini, or custom.');
     }
+    settings.aiVideoProvider = String(settings.aiVideoProvider || '').toLowerCase();
+    if (!['', 'runway', 'luma', 'kling', 'custom'].includes(settings.aiVideoProvider)) {
+      throw new Error('AI video provider must be Runway, Luma, Kling, or custom.');
+    }
+    settings.aiVideoModel = String(settings.aiVideoModel || '').trim().slice(0, 120);
     settings.aiTemperature = Math.max(0, Math.min(2, Number(settings.aiTemperature ?? 0.7)));
     settings.aiMaxTokens = Math.max(256, Math.min(8000, Number(settings.aiMaxTokens || 1600)));
     if (settings.aiBaseUrl) {
