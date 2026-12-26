@@ -109,7 +109,7 @@ const sourcePostSchema = new mongoose.Schema({
   _id: { type: String, required: true }, ownerId: { type: String, index: true },
   sourceId: String, platform: String, externalId: String, dedupeKey: String,
   url: String, title: String, caption: String, description: String, author: String,
-  publishedAt: Date, thumbnailUrl: String, mediaUrl: String,
+  publishedAt: Date, thumbnailUrl: String, mediaUrl: String, durationSeconds: Number,
   metrics: mongoose.Schema.Types.Mixed, raw: mongoose.Schema.Types.Mixed,
   fetchedAt: Date, status: String, aiJobId: String,
   processingState: String, processingReason: String,

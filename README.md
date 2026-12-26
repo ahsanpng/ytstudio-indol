@@ -275,3 +275,17 @@ Three flows on top of the existing pipeline:
 - Job states: waiting → claimed → generating → done/failed. On submit the
   pipeline continues automatically: copyright gate → schedule → post.
 - The Chrome MV3 extension lives in the frontend repo under `extension/`.
+
+## Six-step endpoints
+
+Load `POST /api/channels/load` · Save `GET /api/source-posts`
+(`sort=all|newest|oldest|views|least_views|most_liked|longest|shortest`,
+`search`, `state=all|new|queued|done`, returns `counts`) ·
+Generate route setting `generationRoute=extension|ai_api`
+(`PUT /api/settings`; extension jobs under `/api/extension/*`, AI API via
+`aiVideoProvider` + write-only `AI_VIDEO_API_KEY`) ·
+Copyright gate inside the pipeline, result on `GET /api/queue` items ·
+Schedule `POST /api/sources/:id/schedule-plan` ·
+Upload at slot via `GET /api/cron/auto-check` and `POST /api/queue/run-now`
+(also processes due uploads). Home summary: `GET /api/home`.
+Selected-only schedule plans queue only the selected videos.

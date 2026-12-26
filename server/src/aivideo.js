@@ -18,6 +18,28 @@ export function aiVideoConfig(settings = {}, resolved = {}) {
   return { provider, apiKey, baseUrl, model, configured };
 }
 
+// Step 3 route: Muse extension (default) or an AI provider API.
+// Legacy settings with a provider already chosen keep using that provider.
+export function resolveGenerationRoute(settings = {}, resolved = {}) {
+  const route = clean(settings.generationRoute).toLowerCase();
+  if (route === 'ai_api' || route === 'extension') return route;
+  return aiVideoConfig(settings, resolved).configured ? 'ai_api' : 'extension';
+}
+export function generationRouteInfo(settings = {}, resolved = {}, extensionConnected = false) {
+  const route = resolveGenerationRoute(settings, resolved);
+  const config = aiVideoConfig(settings, resolved);
+  return {
+    route,
+    label: route === 'extension' ? 'Muse extension' : `AI API (${config.provider || 'choose provider'})`,
+    provider: config.provider, model: config.model,
+    aiApiConfigured: config.configured, extensionConnected: Boolean(extensionConnected),
+    ready: route === 'extension' ? Boolean(extensionConnected) : config.configured,
+    waitReason: route === 'extension'
+      ? (extensionConnected ? '' : 'Connect the Muse extension in Setup.')
+      : aiVideoWaitReason(settings, resolved)
+  };
+}
+
 export function aiVideoWaitReason(settings = {}, resolved = {}) {
   const { provider, apiKey, baseUrl } = aiVideoConfig(settings, resolved);
   if (!provider) return 'Add AI video key in Setup and choose a provider.';

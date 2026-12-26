@@ -36,7 +36,8 @@ import {
   MANAGEMENT_STAGES, adaptGeneratedSeo, backoffMs, extractSourceSeo, overviewCounts
 } from './management.js';
 import {
-  AI_VIDEO_SECRET_KEYS, aiVideoConfig, aiVideoWaitReason, planSlots, pollAiVideo, submitAiVideo
+  AI_VIDEO_SECRET_KEYS, aiVideoConfig, aiVideoWaitReason, generationRouteInfo,
+  planSlots, pollAiVideo, resolveGenerationRoute, submitAiVideo
 } from './aivideo.js';
 
 const id = prefix => `${prefix}-${crypto.randomUUID()}`;
@@ -1942,7 +1943,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       item.generatedSeo = adaptGeneratedSeo(item.sourceSeo, job.package);
       await req.store.saveManagement(item);
       const extensionConnected = Boolean(await req.store.getSecret('EXTENSION_TOKEN_HASH'));
-      if ((!aiConfigured || job.package.generatedBy === 'template') && !extensionConnected) {
+      const generationRoute = resolveGenerationRoute(settings, resolved);
+      if ((!aiConfigured || job.package.generatedBy === 'template') &&
+          generationRoute === 'extension' && !extensionConnected) {
         item.resumeStage = 'ai_recreating';
         await setManagementStage(req, item, 'ai_recreating',
           'Waiting for AI provider: template draft only (not AI-generated). Add AI_API_KEY and choose provider/model; adapted SEO is ready and this item will recreate automatically.', true);
@@ -1955,13 +1958,24 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       // 4) Render worker renders the recreated package.
       attemptedStage = 'rendering';
       if (!job.renderedFileUrl) {
-        if (!resolved.RENDER_WORKER_URL && !aiVideoConfig(settings, resolved).configured) {
+        if (settings.generationRoute === 'extension' ||
+            (!resolved.RENDER_WORKER_URL && !aiVideoConfig(settings, resolved).configured)) {
           item.resumeStage = 'rendering';
           job.generation = job.generation?.state === 'done' ? job.generation
             : { state: 'waiting', queuedAt: job.generation?.queuedAt || now() };
           await req.store.saveAiJob(job);
           await setManagementStage(req, item, 'rendering',
-            'Waiting for Muse extension to generate the video. Add AI video key in Setup, or connect the extension.', true);
+            extensionConnected
+              ? 'Waiting for Muse extension to generate the video.'
+              : 'Waiting for Muse extension. Connect the extension in Setup.', true);
+          return item;
+        }
+        if (generationRoute === 'ai_api' && !aiVideoConfig(settings, resolved).configured) {
+          item.resumeStage = 'rendering';
+          job.generation = { state: 'api_waiting', queuedAt: job.generation?.queuedAt || now() };
+          await req.store.saveAiJob(job);
+          await setManagementStage(req, item, 'rendering',
+            `Waiting for AI API: ${aiVideoWaitReason(settings, resolved)}`, true);
           return item;
         }
         if (aiVideoConfig(settings, resolved).configured) {
@@ -2385,10 +2399,12 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const slots = planSlots({
       count: posts.length, startDate: req.body.startDate, perDay, times, timezone
     });
-    source.managementEnabled = true;
+    // Selected-only plan queues only the selected videos. Enabling
+    // management would auto-queue every saved video on the next sync.
+    if (!selectedIds.length) source.managementEnabled = true;
     source.schedulePlan = {
       perDay, times, timezone, startDate: req.body.startDate || '',
-      total: posts.length, createdAt: now()
+      total: posts.length, selectedOnly: Boolean(selectedIds.length), createdAt: now()
     };
     source.updatedAt = now();
     await req.store.saveSource(source);
@@ -2414,33 +2430,81 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       note: `${planned} videos planned, ${perDay} per day, oldest first.`
     });
   }));
-  // Flow 3: queue / schedule list.
-  app.get('/api/queue', route(async (req, res) => {
+  // Steps 4-6: queue shows copyright result, schedule slot, upload state.
+  const queuePayload = async req => {
     const sync = await syncManagementItems(req);
     await syncManagementVideoStates(req, sync.items);
     const items = oldestManagementFirst(await req.store.listManagement());
     const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const { resolved } = await resolveEnv(req.user.id);
+    const extensionConnected = Boolean(await req.store.getSecret('EXTENSION_TOKEN_HASH'));
     const postsById = new Map((data.sourcePosts || []).map(post => [post.id, post]));
+    const jobsById = new Map((data.aiJobs || []).map(job => [job.id, job]));
     const queue = items.map(item => {
       const post = postsById.get(item.sourcePostId) || {};
+      const job = jobsById.get(item.aiJobId) || {};
+      const report = job.copyrightReport || {};
+      const score = item.copyright?.score ?? report.riskScore ?? report.score ?? null;
+      const level = item.copyright?.level || report.level || '';
       return {
         ...item,
         thumbnailUrl: post.thumbnailUrl || '',
         sourceTitle: post.title || item.sourceSeo?.title || '',
-        sourceUrl: post.url || item.sourceSeo?.url || ''
+        sourceUrl: post.url || item.sourceSeo?.url || '',
+        copyright: {
+          score, level,
+          passed: score !== null && !['high', 'blocked'].includes(level),
+          held: item.stage === 'held' && /copyright/i.test(item.reason || '')
+        },
+        plannedAt: item.scheduledAt || item.plannedPublishAt || null
       };
     }).sort((a, b) =>
-      String(a.scheduledAt || a.plannedPublishAt || '9999').localeCompare(
-        String(b.scheduledAt || b.plannedPublishAt || '9999')));
-    res.json({
-      ok: true, items: queue, total: queue.length,
-      counts: overviewCounts(items),
-      paused: Boolean(data.settings.managementPaused || data.settings.automationPaused)
-    });
+      String(a.plannedAt || '9999').localeCompare(String(b.plannedAt || '9999')));
+    const connection = await req.store.getYouTubeConnection();
+    const blockers = [];
+    if (!connection || connection.status === 'needs_reconnect') blockers.push('YouTube channel not connected.');
+    else if (!settings.channelConfirmed) blockers.push('Channel not confirmed in Setup.');
+    else if (settings.testUploadStatus !== 'passed') blockers.push('Private test upload not passed.');
+    const route = generationRouteInfo(settings, resolved, extensionConnected);
+    if (!route.ready) blockers.push(route.waitReason);
+    if (settings.managementPaused || settings.automationPaused) blockers.push('Queue is paused.');
+    const counts = overviewCounts(items);
+    return {
+      items: queue, total: queue.length, counts,
+      scheduled: counts.scheduled || 0, uploaded: counts.uploaded || 0,
+      held: counts.held || 0, failed: counts.failed || 0,
+      nextUploadAt: queue.find(item => item.stage === 'scheduled')?.plannedAt || null,
+      generationRoute: route, blockers,
+      paused: Boolean(settings.managementPaused || settings.automationPaused)
+    };
+  };
+  app.get('/api/queue', route(async (req, res) => {
+    res.json({ ok: true, ...(await queuePayload(req)) });
   }));
   app.post('/api/queue/run-now', route(async (req, res) => {
     const summary = await runManagement(req, { maxItems: req.body?.maxItems });
-    res.json({ ok: true, summary });
+    // Step 6: also upload anything whose schedule slot is due now.
+    const upload = await runAutoCheck(req, true);
+    res.json({ ok: true, summary, upload, ...(await queuePayload(req)) });
+  }));
+  // Home summary for the Create page: whole 6-step system at a glance.
+  app.get('/api/home', route(async (req, res) => {
+    const data = await req.store.dashboard();
+    const queue = await queuePayload(req);
+    const jobs = await generationJobs(req);
+    res.json({
+      ok: true,
+      accounts: (data.sources || []).length,
+      savedVideos: (data.sourcePosts || []).length,
+      inQueue: queue.total, scheduled: queue.scheduled, uploaded: queue.uploaded,
+      held: queue.held, failed: queue.failed,
+      waitingGeneration: jobs.filter(job => job.state === 'waiting').length,
+      nextUploadAt: queue.nextUploadAt,
+      generationRoute: queue.generationRoute,
+      channelConnected: !queue.blockers.some(text => /YouTube|Channel|test upload/.test(text)),
+      blockers: queue.blockers
+    });
   }));
 
   // --- Muse extension generation queue ---
@@ -2756,6 +2820,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       added, duplicates, hasMore: Boolean(source.hasMore), limited, needsVideoLinks, note, message: note
     });
   }));
+  // Step 2: saved videos, server-side sort / search / state filter.
   app.get('/api/source-posts', route(async (req, res) => {
     const data = await req.store.dashboard();
     let posts = [...(data.sourcePosts || [])];
@@ -2766,26 +2831,58 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       }
       posts = posts.filter(post => post.sourceId === sourceId);
     }
-    const search = String(req.query.search || '').trim().toLowerCase();
+    const itemsByPost = new Map((await req.store.listManagement())
+      .map(item => [item.sourcePostId, item]));
+    const savedState = post => {
+      const item = itemsByPost.get(post.id);
+      if (item?.stage === 'uploaded' || ['posted', 'uploaded', 'done'].includes(post.processingState)) return 'done';
+      if (item || ['queued', 'ai_done', 'copyright_checked', 'scheduled', 'held', 'failed', 'needs_check']
+        .includes(post.processingState)) return 'queued';
+      return 'new';
+    };
+    const enrich = post => ({
+      ...post,
+      savedState: savedState(post),
+      views: Number(post.metrics?.views || 0),
+      likes: Number(post.metrics?.likes || 0),
+      durationSeconds: Number(post.durationSeconds || post.metrics?.durationSeconds || 0),
+      queueStage: itemsByPost.get(post.id)?.stage || ''
+    });
+    posts = posts.map(enrich);
+    const counts = { all: posts.length, new: 0, queued: 0, done: 0 };
+    for (const post of posts) counts[post.savedState] += 1;
+    const search = String(req.query.search || req.query.q || '').trim().toLowerCase();
     if (search) {
       posts = posts.filter(post =>
         `${post.title || ''} ${post.caption || ''} ${post.author || ''}`.toLowerCase().includes(search));
     }
-    const sort = String(req.query.sort || 'all');
-    if (!['all', 'newest', 'oldest', 'views'].includes(sort)) {
-      throw fail('Sort must be all, newest, oldest, or views.', 400);
+    const state = String(req.query.state || 'all').toLowerCase();
+    if (!['all', 'new', 'queued', 'done'].includes(state)) {
+      throw fail('State must be all, new, queued, or done.', 400);
     }
-    // 'all' (default): every loaded video, in loaded order, paginated.
+    if (state !== 'all') posts = posts.filter(post => post.savedState === state);
+    const sort = String(req.query.sort || 'all');
+    const sorts = ['all', 'newest', 'oldest', 'views', 'least_views', 'longest', 'shortest', 'most_liked'];
+    if (!sorts.includes(sort)) throw fail(`Sort must be one of: ${sorts.join(', ')}.`, 400);
+    const by = key => (a, b) => Number(b[key] || 0) - Number(a[key] || 0) || postTime(b) - postTime(a);
     posts = sort === 'all'
       ? [...posts].sort((a, b) => new Date(a.fetchedAt || 0) - new Date(b.fetchedAt || 0) || String(a.id).localeCompare(String(b.id)))
       : sort === 'oldest' ? oldestFirst(posts)
-      : sort === 'views'
-        ? [...posts].sort((a, b) => Number(b.metrics?.views || 0) - Number(a.metrics?.views || 0) || postTime(b) - postTime(a))
-        : newestFirst(posts);
+      : sort === 'views' ? [...posts].sort(by('views'))
+      : sort === 'least_views' ? [...posts].sort((a, b) => a.views - b.views || postTime(b) - postTime(a))
+      : sort === 'longest' ? [...posts].sort(by('durationSeconds'))
+      : sort === 'shortest' ? [...posts].sort((a, b) =>
+          (a.durationSeconds || Infinity) - (b.durationSeconds || Infinity) || postTime(b) - postTime(a))
+      : sort === 'most_liked' ? [...posts].sort(by('likes'))
+      : newestFirst(posts);
     const total = posts.length;
     const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    res.json({ ok: true, posts: posts.slice(offset, offset + limit), total, limit, offset, sort, hasMore: offset + limit < total, nextOffset: offset + limit < total ? offset + limit : null });
+    res.json({
+      ok: true, posts: posts.slice(offset, offset + limit), total, counts,
+      limit, offset, sort, state, search,
+      hasMore: offset + limit < total, nextOffset: offset + limit < total ? offset + limit : null
+    });
   }));
   app.post('/api/sources/:id/load-more', route(async (req, res) => {
     const { source } = await findSource(req, req.params.id);
@@ -3611,7 +3708,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     'watcherEnabled', 'watcherCheckIntervalMinutes', 'watcherMaxPostsPerCheck',
     'watcherAutoCreateDraft', 'watcherAutoApprove', 'watcherRequireFactCheck',
     'watcherAutoGenerate', 'watcherVisualStyle', 'aiProvider', 'aiModel', 'aiBaseUrl',
-    'aiTemperature', 'aiMaxTokens', 'aiVideoProvider', 'aiVideoModel', 'renderProvider', 'imageProvider', 'ttsProvider', 'voiceName',
+    'aiTemperature', 'aiMaxTokens', 'generationRoute', 'aiVideoProvider', 'aiVideoModel', 'renderProvider', 'imageProvider', 'ttsProvider', 'voiceName',
     'copyrightMaxAllowedRisk', 'copyrightAutoApproveMaxRisk', 'copyrightRequireManualReview',
     'copyrightRequireLicenceNotes', 'copyrightRequireAttribution', 'copyrightRequireDisclosure'
   ];
@@ -3634,6 +3731,10 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     settings.copyrightAutoApproveMaxRisk = Math.max(0, Math.min(100, Number(settings.copyrightAutoApproveMaxRisk ?? 29)));
     if (!['template', 'openai', 'gemini', 'custom'].includes(settings.aiProvider)) {
       throw new Error('AI provider must be template, OpenAI, Gemini, or custom.');
+    }
+    settings.generationRoute = String(settings.generationRoute || '').toLowerCase();
+    if (!['', 'extension', 'ai_api'].includes(settings.generationRoute)) {
+      throw new Error('Generation route must be Muse extension or AI API.');
     }
     settings.aiVideoProvider = String(settings.aiVideoProvider || '').toLowerCase();
     if (!['', 'runway', 'luma', 'kling', 'custom'].includes(settings.aiVideoProvider)) {
