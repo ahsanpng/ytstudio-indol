@@ -101,6 +101,7 @@ const sourceAccountSchema = new mongoose.Schema({
   fullAuto: { type: Boolean, default: false },
   managementEnabled: { type: Boolean, default: false },
   schedulePlan: mongoose.Schema.Types.Mixed,
+  fullAutoConfig: mongoose.Schema.Types.Mixed,
   nextPageToken: String, uploadsPlaylistId: String, loadRoute: String,
   loadNote: String, hasMore: { type: Boolean, default: false }, lastLoadedAt: Date,
   lastCheckedAt: Date, nextCheckAt: Date, lastError: String, failureCount: { type: Number, default: 0 }

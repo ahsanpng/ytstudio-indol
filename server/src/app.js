@@ -1444,6 +1444,160 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     }
     return queued;
   };
+  // --- Full Auto logic: one press queues everything, oldest-first ---
+  // Config lives on the account; slots are assigned up front and continue
+  // after the account's last slot, so new videos append to the end.
+  const normalizeFullAutoConfig = (input = {}, settings = {}, existing = {}) => {
+    const perDay = Math.max(1, Math.min(10,
+      Math.round(Number(input.perDay ?? existing.perDay ?? settings.postsPerDay) || 1)));
+    const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(input.time || ''))
+      ? String(input.time)
+      : (existing.time || settings.dailyTime || '19:00');
+    const timezone = String(input.timezone || existing.timezone || settings.timezone || 'Asia/Karachi');
+    try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }); }
+    catch { throw fail('Timezone is invalid. Use e.g. Asia/Karachi.', 400); }
+    const route = input.route ?? existing.route ?? settings.generationRoute ?? 'extension';
+    if (!['extension', 'ai_api'].includes(route)) {
+      throw fail('Generation route must be extension or ai_api.', 400);
+    }
+    return {
+      enabled: true, paused: false, perDay, time, timezone, route,
+      watchNew: input.watchNew === undefined ? existing.watchNew !== false : Boolean(input.watchNew),
+      startedAt: existing.startedAt || now(), updatedAt: now()
+    };
+  };
+  const fullAutoConfigOf = (source, settings = {}) => source?.fullAutoConfig?.enabled
+    ? source.fullAutoConfig
+    : (source?.fullAuto ? normalizeFullAutoConfig({}, settings) : null);
+  // Ensure one management item per saved post (dedupe by sourcePostId) and
+  // give every unplanned item the next schedule slot after the last one.
+  const queueFullAutoAccount = async (req, source) => {
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const config = fullAutoConfigOf(source, settings);
+    if (!config || config.paused) return { queued: 0, planned: 0 };
+    const posts = oldestFirst((data.sourcePosts || []).filter(post => post.sourceId === source.id));
+    const items = await req.store.listManagement();
+    const byPostId = new Map(items.map(item => [item.sourcePostId, item]));
+    let queued = 0;
+    for (const post of posts) {
+      if (byPostId.has(post.id)) continue;
+      const item = {
+        id: id('management'), ownerId: req.user.id,
+        sourceId: source.id, sourcePostId: post.id, platform: post.platform,
+        stage: 'loaded', reason: '', resumeStage: '', retryCount: 0, nextRetryAt: null,
+        history: [{ stage: 'loaded', detail: 'Full Auto queued this video oldest-first.', at: now() }],
+        sourceSeo: extractSourceSeo(post),
+        generatedSeo: { title: '', description: '', tags: [], hashtags: [], pinnedComment: '', generatedBy: '' },
+        download: { status: 'pending', url: '', publicId: '', storage: '', size: 0, note: '' },
+        aiJobId: post.aiJobId || null, videoId: null,
+        copyright: { score: null, level: '' },
+        origin: 'full_auto', plannedPublishAt: null, schedulePlan: null,
+        scheduledAt: null, youtubeUrl: '', createdAt: now(), updatedAt: now()
+      };
+      try { await req.store.saveManagement(item); }
+      catch (error) { if (error.code !== 11000) throw error; continue; }
+      byPostId.set(post.id, item);
+      queued += 1;
+    }
+    const own = posts.map(post => byPostId.get(post.id)).filter(Boolean);
+    const needSlot = own.filter(item => !item.plannedPublishAt && !item.scheduledAt &&
+      item.stage !== 'uploaded');
+    let planned = 0;
+    if (needSlot.length) {
+      const occupied = new Set();
+      for (const item of byPostId.values()) {
+        for (const value of [item.plannedPublishAt, item.scheduledAt]) {
+          if (value) occupied.add(new Date(value).toISOString());
+        }
+      }
+      for (const video of data.videos || []) {
+        if (video.publishAt) occupied.add(new Date(video.publishAt).toISOString());
+      }
+      const ownSlots = own
+        .map(item => item.plannedPublishAt || item.scheduledAt)
+        .filter(Boolean).map(value => new Date(value).getTime());
+      const lastSlot = ownSlots.length ? Math.max(...ownSlots) : 0;
+      const candidates = planSlots({
+        count: Math.min(1000, needSlot.length + occupied.size + 10),
+        perDay: config.perDay, times: [config.time], timezone: config.timezone
+      }).filter(slot => new Date(slot).getTime() > lastSlot && !occupied.has(slot));
+      for (const [index, item] of needSlot.entries()) {
+        if (!candidates[index]) break;
+        item.plannedPublishAt = candidates[index];
+        item.schedulePlan = {
+          perDay: config.perDay, times: [config.time], timezone: config.timezone,
+          fullAuto: true, createdAt: now()
+        };
+        item.updatedAt = now();
+        await req.store.saveManagement(item);
+        planned += 1;
+      }
+    }
+    return { queued, planned };
+  };
+  const fullAutoSummary = async (req, source) => {
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const config = fullAutoConfigOf(source, settings);
+    const posts = (data.sourcePosts || []).filter(post => post.sourceId === source.id);
+    const items = (await req.store.listManagement()).filter(item => item.sourceId === source.id);
+    const counts = overviewCounts(items);
+    const done = counts.uploaded || 0;
+    const upcoming = items
+      .filter(item => item.stage !== 'uploaded')
+      .map(item => item.scheduledAt || item.plannedPublishAt)
+      .filter(Boolean).sort();
+    const future = upcoming.filter(value => new Date(value).getTime() > Date.now());
+    return {
+      sourceId: source.id, platform: source.platform,
+      handle: source.handle || '', name: source.name || source.handle || source.accountId || '',
+      profileUrl: source.profileUrl || '',
+      enabled: Boolean(config), paused: Boolean(config?.paused),
+      watching: Boolean(config && !config.paused && config.watchNew !== false),
+      config,
+      totalVideos: posts.length,
+      queued: items.filter(item => item.stage !== 'uploaded').length,
+      done, held: counts.held || 0, failed: counts.failed || 0,
+      counts,
+      nextUploadAt: future[0] || upcoming[0] || null,
+      lastSlotAt: upcoming[upcoming.length - 1] || null
+    };
+  };
+  const startFullAuto = async (req, source, input = {}) => {
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    const config = normalizeFullAutoConfig(input, settings, source.fullAutoConfig || {});
+    source.fullAutoConfig = config;
+    source.fullAuto = true;
+    source.managementEnabled = true;
+    source.schedulePlan = {
+      perDay: config.perDay, times: [config.time], timezone: config.timezone,
+      fullAuto: true, selectedOnly: false, createdAt: now()
+    };
+    source.updatedAt = now();
+    await req.store.saveSource(source);
+    // The pipeline reads route/cadence from settings; keep them in step.
+    await req.store.saveSettings({
+      ...settings, id: 'settings', generationRoute: config.route,
+      postsPerDay: config.perDay, dailyTime: config.time, timezone: config.timezone
+    });
+    await queueLoadedPosts(req, source);
+    const { queued, planned } = await queueFullAutoAccount(req, source);
+    await event(req, null, 'full_auto_started',
+      `${source.platform} ${source.handle || source.accountId}: ${config.perDay}/day at ${config.time} ${config.timezone}.`);
+    let summary = null;
+    if (input.runNow !== false) {
+      summary = await runManagement(req, { maxItems: Math.min(config.perDay, 5) });
+    }
+    const status = await fullAutoSummary(req, source);
+    return {
+      ...status, queuedNow: queued, plannedNow: planned, summary,
+      note: `Full Auto is on for ${status.name || 'this account'}: ${status.totalVideos} videos, ` +
+        `${config.perDay} per day at ${config.time}. Everything else is automatic.`
+    };
+  };
+
   const fullAutoBlockers = async (req, data) => {
     const { resolved } = await resolveEnv(req.user.id);
     const settings = data.settings;
@@ -1499,6 +1653,10 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     await req.store.saveSource(source);
     if (source.fullAuto) await queueLoadedPosts(req, source);
     if (source.managementEnabled || source.fullAuto) await syncManagementItems(req);
+    if (source.fullAutoConfig?.enabled && !source.fullAutoConfig.paused &&
+        source.fullAutoConfig.watchNew !== false) {
+      await queueFullAutoAccount(req, source);
+    }
     await event(req, null, 'channel_loaded',
       `${source.platform} ${source.handle || source.accountId}: ${ingest.saved.length} new, ${ingest.duplicates} already loaded.`);
     return { result, ingest };
@@ -1705,7 +1863,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
   // auto-check at its slot. Waiting states name the missing setup; held
   // states name the gate; transient failures back off and resume.
   const managementEligibleSource = source =>
-    Boolean(source && source.enabled !== false && (source.managementEnabled || source.fullAuto));
+    Boolean(source && source.enabled !== false && (source.managementEnabled || source.fullAuto) &&
+      !source.fullAutoConfig?.paused &&
+      !(source.fullAutoConfig?.enabled && source.fullAutoConfig?.watchNew === false));
   const managementSortTime = item =>
     new Date(item.sourceSeo?.publishedAt || item.createdAt || 0).getTime() || 0;
   const oldestManagementFirst = items => [...items].sort((a, b) =>
@@ -2143,7 +2303,10 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     }
     summary.synced = await syncManagementVideoStates(req, sync.items);
     const nowMs = Date.now();
+    const pausedSources = new Set((data.sources || [])
+      .filter(source => source.fullAutoConfig?.paused).map(source => source.id));
     const eligible = sync.items.filter(item =>
+      !pausedSources.has(item.sourceId) &&
       ['loaded', 'downloading', 'downloaded', 'seo_extracted', 'ai_recreating', 'rendering', 'copyright_check', 'failed']
         .includes(item.stage) &&
       !(item.nextRetryAt && new Date(item.nextRetryAt).getTime() > nowMs));
@@ -2733,8 +2896,8 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     res.json({ ok: true, results });
   }));
   // --- Channel-link loading: paste a link, see that account's videos here ---
-  app.post('/api/channels/load', route(async (req, res) => {
-    const parsed = parseChannelUrl(req.body.url || req.body.link || '');
+  const loadAccountByUrl = async (req, url, limitInput) => {
+    const parsed = parseChannelUrl(url || '');
     const data = await req.store.dashboard();
     const { resolved } = await resolveEnv(req.user.id);
     let { handle, accountId, profileUrl } = parsed;
@@ -2775,7 +2938,7 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
       await req.store.saveSource(source);
     }
     // Load ALL account videos by default (bounded at 1000).
-    const limit = Math.max(1, Math.min(1000, Number(req.body.limit) || 1000));
+    const limit = Math.max(1, Math.min(1000, Number(limitInput) || 1000));
     let note = '';
     let limited = false;
     let needsVideoLinks = false;
@@ -2815,10 +2978,79 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     const fresh = await req.store.dashboard();
     const all = newestFirst((fresh.sourcePosts || []).filter(p => p.sourceId === source.id));
     const posts = all.slice(0, 200);
-    res.json({
+    return {
       ok: true, source, posts, count: posts.length, total: all.length,
       added, duplicates, hasMore: Boolean(source.hasMore), limited, needsVideoLinks, note, message: note
-    });
+    };
+  };
+  app.post('/api/channels/load', route(async (req, res) => {
+    res.json(await loadAccountByUrl(req, req.body.url || req.body.link || '', req.body.limit));
+  }));
+  // --- Full Auto: one press, system does everything ---
+  app.post('/api/full-auto/start', route(async (req, res) => {
+    let source;
+    if (req.body.sourceId) {
+      ({ source } = await findSource(req, req.body.sourceId));
+      // Refresh the account so every current video is saved before queueing.
+      await loadIntoSource(req, source, { limit: 1000 }).catch(() => null);
+    } else {
+      const loaded = await loadAccountByUrl(req, req.body.url || req.body.link || '', 1000);
+      source = loaded.source;
+    }
+    const result = await startFullAuto(req, source, req.body);
+    res.status(201).json({ ok: true, ...result, message: result.note });
+  }));
+  app.get('/api/full-auto', route(async (req, res) => {
+    const data = await req.store.dashboard();
+    const accounts = [];
+    for (const source of data.sources || []) {
+      if (source.fullAuto || source.fullAutoConfig?.enabled) {
+        accounts.push(await fullAutoSummary(req, source));
+      }
+    }
+    res.json({ ok: true, accounts });
+  }));
+  app.get('/api/sources/:id/full-auto', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    res.json({ ok: true, ...(await fullAutoSummary(req, source)) });
+  }));
+  app.post('/api/sources/:id/full-auto/pause', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    if (!source.fullAutoConfig?.enabled && !source.fullAuto) {
+      throw fail('Full Auto is not on for this account.', 400);
+    }
+    const data = await req.store.dashboard();
+    const settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    source.fullAutoConfig = {
+      ...normalizeFullAutoConfig({}, settings, source.fullAutoConfig || {}),
+      ...(source.fullAutoConfig || {}), enabled: true, paused: true, updatedAt: now()
+    };
+    source.updatedAt = now();
+    await req.store.saveSource(source);
+    await event(req, null, 'full_auto_paused', `${source.platform}: ${source.handle || source.accountId}`);
+    const status = await fullAutoSummary(req, source);
+    res.json({ ok: true, ...status, note: 'Full Auto paused. Nothing new will queue or upload.', message: 'Full Auto paused.' });
+  }));
+  app.post('/api/sources/:id/full-auto/resume', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    const result = await startFullAuto(req, source, { ...(source.fullAutoConfig || {}), ...req.body });
+    res.json({ ok: true, ...result, message: result.note });
+  }));
+  app.post('/api/sources/:id/full-auto/watch', route(async (req, res) => {
+    const { source } = await findSource(req, req.params.id);
+    if (typeof req.body.watchNew !== 'boolean') throw fail('Send watchNew as true or false.', 400);
+    if (!source.fullAutoConfig?.enabled) throw fail('Start Full Auto first.', 400);
+    source.fullAutoConfig = { ...source.fullAutoConfig, watchNew: req.body.watchNew, updatedAt: now() };
+    source.updatedAt = now();
+    await req.store.saveSource(source);
+    if (req.body.watchNew && !source.fullAutoConfig.paused) {
+      await queueFullAutoAccount(req, source);
+    }
+    const status = await fullAutoSummary(req, source);
+    const note = req.body.watchNew
+      ? 'Watching this account: new videos add automatically.'
+      : 'Not watching: new videos will not add automatically.';
+    res.json({ ok: true, ...status, note, message: note });
   }));
   // Step 2: saved videos, server-side sort / search / state filter.
   app.get('/api/source-posts', route(async (req, res) => {
@@ -2919,6 +3151,9 @@ export function createApp(baseStore = new MemoryStore(), options = {}) {
     }
     if (!req.body.enabled) {
       source.fullAuto = false;
+      if (source.fullAutoConfig) {
+        source.fullAutoConfig = { ...source.fullAutoConfig, enabled: false, paused: false, updatedAt: now() };
+      }
       source.updatedAt = now();
       await req.store.saveSource(source);
       await event(req, null, 'full_auto_disabled', `${source.platform}: ${source.handle || source.accountId}`);

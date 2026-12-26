@@ -119,11 +119,23 @@ Paste a channel link; the backend loads that account's videos inside the app.
   stored token, or an RSS/official-API re-check → `{ok, added, total, hasMore,
   note}`. Refresh (`POST /api/sources/:id/check`) also stores only new posts.
 
-**Full Auto per watched account** (user enables once):
+**Full Auto per watched account** (one press, system does everything):
 
-- `PUT /api/sources/:id/full-auto` `{enabled}` — enabling loads ALL account
-  videos (YouTube API pagination to the end, safety cap 1000; RSS/other
-  platforms labelled limited) and queues them oldest-first. Disabling keeps
+- `POST /api/full-auto/start` `{url|sourceId, perDay=1, time='19:00',
+  timezone, route='extension'|'ai_api', watchNew=true}` — loads ALL account
+  videos, saves them, queues ALL oldest-first with schedule slots assigned
+  up front (continuing after the account's last slot, idempotent — restart
+  never duplicates), then the pipeline makes each video, copyright tests
+  it, and uploads at its slot. Config is stored per account
+  (`fullAutoConfig`) and mirrored into settings route/cadence.
+- `GET /api/full-auto` / `GET /api/sources/:id/full-auto` — live summary:
+  total videos, done, in queue, next upload, watching/paused, config.
+- `POST /api/sources/:id/full-auto/pause|resume` — pause stops new queueing
+  and advancing; resume queues anything waiting after the last slot.
+- `POST /api/sources/:id/full-auto/watch` `{watchNew}` — when watching,
+  account checks/cron append new videos to the queue end with next slots.
+- `PUT /api/sources/:id/full-auto` `{enabled}` — legacy toggle; enabling
+  loads ALL account videos and queues them oldest-first. Disabling keeps
   loaded videos and markers; nothing auto-posts.
 - `GET /api/sources/:id/queue` → `{ok, source, counts, total, posted, held,
   nextVideo, blockers, hasMore, note}`
